@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 id=${1:-$(xcrun simctl list devices available | grep -E 'iPhone (17|16|15)' | head -1 | grep -oE '[0-9A-F-]{36}')}
 app=app.obd.carcheck
 xcrun simctl boot "$id" 2>/dev/null || true; xcrun simctl bootstatus "$id" >/dev/null
+xcrun simctl getenv "$id" SIMULATOR_MODEL_IDENTIFIER; xcrun simctl getenv "$id" SIMULATOR_RUNTIME_VERSION
 xcrun simctl install "$id" ios/build/iphonesimulator/CarCheck.app
 mkdir -p shots
 tap="if(!window.q&&document.body.innerText.includes('Новых ошибок после пуска нет')){window.q=1;setTimeout(()=>document.getElementById('share').click(),6000)}"
