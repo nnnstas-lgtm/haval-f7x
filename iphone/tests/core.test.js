@@ -1,6 +1,7 @@
 // node --test iphone/tests/core.test.js
-const test = require('node:test'), assert = require('node:assert');
-const C = require('../src/core.js'), { FakeCar } = require('../src/car.js');
+const { test: one, describe } = require('node:test'), assert = require('node:assert');
+const all = [], test = (n, f) => all.push([n, f]); // проверки независимы и в основном ждут, поэтому идут одновременно
+const C = require('../src/core.js'), { FakeCar, scenario } = require('../src/car.js');
 const ui = { step() {}, done() {}, progress() {} };
 async function run(o) {
   const car = new FakeCar(o), elm = new C.Elm(car), rep = C.newReport();
@@ -38,7 +39,7 @@ test('отказ блока не выдаётся за «ошибок нет»',
 test('двигатель работает, обрыв, слабый адаптер, тишина', async () => {
   let r = await run({ rpm: 800 }); assert.match(r.rep.fails[0], /Двигатель работает/); assert.ok(!r.car.sent.some(x => x[1] === '3E00'));
   r = await run({ dieAt: '750' }); assert.match(r.rep.fails[0], /потеряна/); assert.ok(r.rep.obd.saved.ok); assert.ok(!C.isComplete(r.rep));
-  r = await run({ unsupported: 'FCSH' }); assert.match(r.rep.fails[0], /копию ELM327/);
+  r = await run({ unsupported: 'CF' }); assert.match(r.rep.fails[0], /копию ELM327/); assert.ok(r.rep.obd.saved.ok); assert.ok(!C.isComplete(r.rep));
   await assert.rejects(new C.Elm(new FakeCar({ mute: true })).raw('ATI', 30), /не отвечает/);
 });
 test('стирание: только блоки с ошибками, затем повторное чтение', async () => {
@@ -81,7 +82,9 @@ test('повтор читает только пропущенное', async () =
 });
 test('проверка адаптера и журнал без VIN', async () => {
   assert.deepEqual((await C.checkAdapter(new C.Elm(new FakeCar()))).missing, []);
-  assert.deepEqual((await C.checkAdapter(new C.Elm(new FakeCar({ unsupported: 'FCS' })))).missing, ['ATFCSH7E0', 'ATFCSD300000', 'ATFCSM1', 'ATFCSM0']);
+  const weak = await C.checkAdapter(new C.Elm(new FakeCar({ unsupported: 'FCS' })));
+  assert.deepEqual(weak.missing, []); assert.deepEqual(weak.weak, ['ATFCSH7E0', 'ATFCSD30000A', 'ATFCSM1', 'ATFCSM0']);
+  assert.deepEqual((await C.checkAdapter(new C.Elm(new FakeCar({ unsupported: ['CF7', 'CM'] })))).missing, ['ATCF700', 'ATCM700']);
   const { elm } = await run({}), j = C.journal(elm);
   assert.match(j, /0902 > \[VIN скрыт\]/); assert.ok(!j.includes('4C4757')); assert.match(j, /1902FF > /);
 });
@@ -130,3 +133,81 @@ test('готовность систем', () => {
   const r = C.readiness([0x82, 0x07, 0x65, 0x04]);
   assert.ok(r.lamp); assert.equal(r.count, 2); assert.equal(r.tests.length, 7); assert.equal(r.tests.filter(t => !t[1]).length, 1);
 });
+
+// --- Слабые адаптеры ---
+const codes = r => r.blocks.map(b => [b.req, b.name, b.codes.map(c => c.code)]);
+test('дешёвый адаптер: длинные ответы собираем вручную, результат тот же', async () => {
+  const want = codes((await run({})).rep);
+  const many = { '701': { res: '741', name: 'ОЧЕНЬ ДЛИННОЕ ИМЯ'.replace(/[^ ]/g, 'X'), codes: 'D0010409'.repeat(40) } };
+  await Promise.all([{ unsupported: 'FCS' }, { unsupported: ['FCS', 'CFC', 'AT0', 'AT1'] }, { lies: 'FCS' }, { lies: ['FCS', 'CFC'] }].map(async o => {
+    const { car, rep } = await run(o);
+    assert.deepEqual(rep.fails, []); assert.ok(C.isComplete(rep), JSON.stringify(o)); assert.deepEqual(codes(rep), want);
+    assert.equal(car.caf, 1); assert.ok(car.sent.every(([, c]) => c.startsWith('AT') || /^(0[123479A]|19|22|3E|30000A|0319|0322)/.test(c)));
+    const m = (await run({ ...o, ecus: JSON.parse(JSON.stringify(many)) })).rep; assert.equal(m.blocks[0].codes.length, 40); assert.equal(m.blocks[0].name.length, 17);
+  }));
+});
+test('дешёвый адаптер: потеря кадра и отказ видны и при ручной сборке', async () => {
+  const [a, b] = await Promise.all([run({ unsupported: 'FCS', drop: true, ecus: { '701': { res: '741', name: 'X', codes: 'D0010409'.repeat(40) } } }),
+    run({ unsupported: 'FCS', ecus: { '701': { res: '741', name: 'X', codes: '', refuse: '33' } } })]);
+  assert.equal(a.rep.blocks[0].ok, false); assert.ok(!C.isComplete(a.rep)); assert.match(b.rep.blocks[0].why, /дилера/);
+});
+test('Escalade: без команды AL или с молчащим фильтром нет ложного «чисто»', async () => {
+  const [a, b] = await Promise.all([run({ gm: true, unsupported: 'AL' }), run({ gm: true, lies: 'CF' })]);
+  for (const r of [a, b]) { assert.ok(!C.isComplete(r.rep)); assert.ok(r.rep.blocks.every(x => !x.ok)); }
+});
+// --- Полный автомат ---
+const fast = { listenMs: 5, waitMs: 5, holdMs: 60, tickMs: 1 };
+const spy = () => { const l = []; return { l, step() {}, done() {}, progress() {}, wait: w => { if (l[l.length - 1] !== w) l.push(w); }, note: t => l.push(t) }; };
+const auto = async (cars, u = spy(), ctl = fast) => {
+  const elms = [], list = cars.map(o => new FakeCar(o)); let i = 0;
+  const rep = await C.autoCheck(async () => { const c = list[Math.min(i++, list.length - 1)]; elms.push(new C.Elm(c)); return elms[elms.length - 1]; }, u, { ...ctl });
+  return { rep, u, list, elm: elms[elms.length - 1], opened: i };
+};
+test('автомат: ждёт зажигание, ждёт остановку двигателя, проверяет и замеряет после пуска', async () => {
+  for (const gm of [false, true]) {
+    const car = scenario(new FakeCar({ gm })), u = spy(), elm = new C.Elm(car);
+    const rep = await C.autoCheck(async () => elm, u, { ...fast });
+    assert.deepEqual(u.l, ['ignition', 'engine', '']); assert.deepEqual(rep.fails, []); assert.ok(C.isComplete(rep)); assert.equal(rep.blocks.length, 4);
+    car.pending = '01710300'; // код появился уже на заведённом двигателе
+    const e = await C.engineTest(elm, C.newBattery(), rep, {}, { ...fast });
+    assert.equal(e.rest, 12.4); assert.equal(e.min, 10.1); assert.ok(e.run > 13.5); assert.equal(e.values['0C'], 800); assert.equal(e.values['42'], 14.1); assert.ok(e.ok);
+    assert.deepEqual(e.codes.map(c => c.code), ['P0171', 'P0300']);
+    const bad = car.sent.filter(([, c]) => !c.startsWith('AT') && /^(04|10|11|14|2E|2F|31|34|3D|AE)/.test(c)); assert.deepEqual(bad, []);
+  }
+});
+test('автомат: после обрыва подключается снова и проверяет до конца', async () => {
+  const { rep, u, opened } = await auto([{ dieAt: '750' }, {}]);
+  assert.equal(opened, 2); assert.ok(u.l.includes('link')); assert.ok(C.isComplete(rep)); assert.match(rep.log, /потеряна[\s\S]*новое подключение/);
+});
+test('автомат: связь рвётся каждый раз, остаётся лучший неполный отчёт', async () => {
+  const { rep, opened } = await auto([{ dieAt: '750' }]);
+  assert.equal(opened, 3); assert.ok(!C.isComplete(rep)); assert.ok(rep.obd.saved.ok); assert.match(rep.fails[0], /потеряна/);
+});
+test('автомат: сбой на адресе дочитывает сам', async () => {
+  const { rep, u } = await auto([{ glitch: '733' }]);
+  assert.ok(u.l.includes('Дочитываю пропущенное')); assert.ok(C.isComplete(rep)); assert.equal(rep.blocks.length, 4);
+});
+test('автомат: остановка и отсутствие адаптера', async () => {
+  const ctl = { ...fast }, u = spy(); u.wait = () => { ctl.stop = true; };
+  const car = new FakeCar({ off: 99 }), rep = await C.autoCheck(async () => new C.Elm(car), u, ctl);
+  assert.match(rep.fails[0], /остановлена/); assert.ok(!rep.obd);
+  await assert.rejects(C.autoCheck(async () => { throw new C.ScanError('Адаптер не найден'); }, spy(), fast), /не найден/);
+});
+test('замер: сброс адаптера при пуске не мешает, без пуска замер заканчивается', async () => {
+  const { rep, elm, list: [car] } = await auto([{}]); let n = 0;
+  car.onCommand = (sh, c) => { if (c === 'ATRV') { n++; if (n === 3) { car.volt = '8.7V'; car.reset(); car.cf = 0; car.cm = 0x7FF; } if (n === 5) { car.rpm = 750; car.volt = '14.0V'; } } };
+  const e = await C.engineTest(elm, C.newBattery(), rep, {}, { ...fast });
+  assert.equal(e.min, 8.7); assert.ok(e.run > 13); assert.equal(e.values['0C'], 750);
+  const b = await auto([{}]); await assert.rejects(C.engineTest(b.elm, C.newBattery(), b.rep, {}, { ...fast, limitMs: 20 }), /не завели/); assert.equal(b.elm.quiet, false);
+});
+test('автомат: адаптер, застрявший в прошлой команде, и быстрый опрос зажигания', async () => {
+  const car = new FakeCar({ off: 6 }), w = car.write.bind(car); let stuck = true;
+  car.write = async s => { if (stuck) { stuck = false; setTimeout(() => car.onData('STOPPED\r\r>?\r\r>'), 1); return; } return w(s); }; // первый байт только прерывает
+  const { fails } = await C.autoCheck(async () => new C.Elm(car), spy(), fast); assert.deepEqual(fails, []);
+  assert.equal(car.sent.filter(x => x[1] === 'ATSP0').length, 1); // долгий подбор протокола только в первый раз
+});
+test('стирание попадает в отчёт', async () => {
+  const { elm, rep } = await run({}); await C.clearSelected(elm, rep, ui, ['7E0', '744'], true);
+  assert.deepEqual(rep.clears[0].blocks.map(b => [b.req, b.before.length, b.after]), [['744', 1, ['B123411']], ['7E0', 2, []]]); assert.equal(rep.clears[0].obd.done, true);
+});
+describe('ядро', { concurrency: true }, () => all.forEach(([n, f]) => one(n, f)));

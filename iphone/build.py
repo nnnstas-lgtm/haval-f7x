@@ -15,7 +15,7 @@ src = lambda n: (H / "src" / n).read_text("utf-8")
 data = json.dumps(db, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 page = src("page.html")
 for key, val in (("/*CSS*/", src("style.css")), ("/*DB*/", f"const DB={data};const DBGM={json.dumps(gm, ensure_ascii=False, separators=(chr(44), chr(58))).replace(chr(60) + chr(47), chr(60) + chr(92) + chr(47))};"),
-                 ("/*JS*/", "\n".join(map(src, ("core.js", "car.js", "advice.js", "app.js"))))):
+                 ("/*JS*/", "\n".join(map(src, ("core.js", "car.js", "advice.js", "report.js", "app.js"))))):
     assert page.count(key) == 1
     page = page.replace(key, val)
 (H / "index.html").write_text(page, "utf-8")

@@ -6,6 +6,8 @@ const NRC = { 0x10: 'общий отказ', 0x11: 'служба не подде
   0x13: 'неверная длина', 0x22: 'условия не выполнены', 0x31: 'запрос вне диапазона', 0x33: 'нужен доступ дилера',
   0x72: 'ошибка записи', 0x78: 'блок не успел ответить', 0x7E: 'недоступно в этом режиме', 0x7F: 'недоступно в этом режиме' };
 const GM_READ = '03A9811200000000'; // GMLAN: текущие и сохранённые коды, по одному кадру на код
+const GO_ON = '30000A0000000000'; // разрешение продолжать длинный ответ, по кадру в 10 мс: дешёвый адаптер не захлебнётся
+const pause = ms => new Promise(r => setTimeout(r, ms));
 const hx = (n, w = 2) => n.toString(16).toUpperCase().padStart(w, '0');
 const bytes = s => (s.match(/../g) || []).map(x => parseInt(x, 16));
 const ascii = b => String.fromCharCode(...b.filter(x => x > 31 && x < 127)).trim();
@@ -13,7 +15,8 @@ class ScanError extends Error {}
 
 class Elm {
   constructor(link) {
-    this.link = link; this.buf = ''; this.wait = null; this.log = []; this.dead = null; this.allowClear = this.allowSession = false;
+    this.link = link; this.buf = ''; this.wait = null; this.log = []; this.dead = null; this.allowClear = this.allowSession = this.hung = this.quiet = false;
+    this.fc = true; this.info = null; this.st = 'STFF'; this.past = '';
     link.onData = s => { this.buf += s; if (this.wait && this.buf.includes('>')) this.wait.ok(); };
     link.onClose = () => { this.dead = new ScanError('Связь с адаптером потеряна'); if (this.wait) this.wait.fail(this.dead); };
   }
@@ -22,7 +25,7 @@ class Elm {
     if (this.buf.includes('>')) return Promise.resolve();
     return new Promise((res, rej) => {
       const end = f => v => { clearTimeout(t); this.wait = null; f(v); };
-      const t = setTimeout(() => this.wait.fail(new ScanError('Адаптер не отвечает')), ms);
+      const t = setTimeout(() => { this.hung = true; this.wait.fail(new ScanError('Адаптер не отвечает')); }, ms);
       this.wait = { ok: end(res), fail: end(rej) };
     });
   }
@@ -31,25 +34,38 @@ class Elm {
     this.buf = '';
     const reply = this._prompt(ms);
     reply.catch(() => {});
-    await this.link.write(cmd + '\r');
-    await reply;
+    try { await this.link.write(cmd + '\r'); await reply; } catch (e) { this.log.push([cmd, [`[${e.message}]`, this.buf.trim()]]); throw e; }
     const lines = this.buf.replace(/[\0>]/g, '').split(/[\r\n]+/).map(x => x.trim()).filter(Boolean);
     if (lines[0] && lines[0].replace(/ /g, '') === cmd) lines.shift();
-    this.log.push([cmd, lines]);
+    if (!this.quiet) this.log.push([cmd, lines]);
     return lines;
   }
   async at(cmd, required = true) {
     const l = await this.raw('AT' + cmd);
+    if (/^ST[0-9A-F]{2}$/.test(cmd)) this.st = cmd;
     if (required && !l.some(x => x.includes('OK')))
       throw new ScanError(`Адаптер не понимает команду AT${cmd}. Скорее всего, это упрощённая копия ELM327: нужен адаптер с полной поддержкой версии 1.4 или новее`);
     return l;
   }
-  async request(p, ms = 12000) {
-    const clear = p === '04' || p === '14FFFFFF';
-    const session = p === '1003' || p === '1001';
+  allow(p) {
+    const clear = p === '04' || p === '14FFFFFF', session = p === '1003' || p === '1001';
     if (!(READ_ONLY.has(p.slice(0, 2)) || p === GM_READ || (clear && this.allowClear) || (session && this.allowSession))) throw new Error('Запрещённая команда ' + p);
+  }
+  async request(p, ms = 12000) {
+    this.allow(p);
     const lines = await this.raw(p, ms);
     return p === GM_READ ? lines : decode(lines);
+  }
+  // Для адаптера, который сам не принимает длинные ответы: разрешение на продолжение шлём отдельным кадром.
+  async manual(res, p, st) {
+    this.allow(p);
+    const was = this.st; let l = [];
+    await this.at('CAF0'); await this.at('CFC0', false); await this.at('ST' + st);
+    try {
+      l = await this.raw((hx(p.length / 2) + p).padEnd(16, '0'), 30000);
+      if (decode(l).errors.some(e => e.startsWith(res))) l = l.concat(await this.raw(GO_ON, 30000));
+    } finally { if (!this.dead && !this.hung) { await this.at('CAF1'); await this.at('CFC1', false); await this.at(was); } }
+    return decode(l);
   }
   async listen(ms, re = /^7[0-9A-F]{4,18}$/) { // адреса, занятые обычным обменом: их не трогаем
     this.buf = '';
@@ -134,7 +150,8 @@ function readiness(d) {
 }
 
 async function functional(elm) {
-  for (const c of ['AR', 'CF700', 'CM700', 'FCSM0', 'SH7DF']) await elm.at(c);
+  for (const c of ['CF700', 'CM700', ...(elm.fc ? ['FCSM0'] : []), 'AT1']) await elm.at(c, false);
+  await elm.at('SH7DF');
 }
 async function readObd(elm) {
   const out = {};
@@ -150,8 +167,19 @@ async function readObd(elm) {
   }
   return out;
 }
+// Принимать ответы только с одного адреса.
+async function only(elm, id) { await elm.at('CF' + id); await elm.at('CM7FF'); }
 async function address(elm, b) {
-  for (const c of ['SH' + b.req, 'CRA' + b.res, 'FCSH' + b.req, 'FCSD300000', 'FCSM1']) await elm.at(c);
+  await elm.at('AT0', false); await elm.at('SH' + b.req); await only(elm, b.res);
+  if (elm.fc) for (const c of ['FCSH' + b.req, 'FCSD30000A', 'FCSM1']) await elm.at(c);
+}
+// Запрос к одному блоку. Если длинный ответ оборвался, собираем его вручную.
+async function ask(elm, b, q) {
+  const good = r => (r.msgs[b.res] || []).some(m => m[0] !== 0x7F || m[2] !== 0x78) && !r.errors.length;
+  let first = null;
+  if (elm.fc) { first = await elm.request(q, 30000); if (!first.errors.some(e => e.startsWith(b.res))) return first; }
+  for (const st of ['32', '96']) { const r = await elm.manual(b.res, q, st); if (good(r)) return r; first = first || r; }
+  return first;
 }
 // Стандартный диагностический сеанс на время одного действия, затем возврат в обычный.
 async function inSession(elm, b, f) {
@@ -181,8 +209,8 @@ function decodeGm(lines, id) {
 async function readGm(elm, b) {
   Object.assign(b, { ok: false, codes: [], why: '', gm: true });
   for (let i = 0; i < 2 && !b.ok; i++) {
-    await elm.at('SH' + b.req); await elm.at('CRA' + gmList(b.req)); await elm.at('CAF0');
-    let r; try { r = decodeGm(await elm.request(GM_READ, 30000), gmList(b.req)); } finally { if (!elm.dead) await elm.at('CAF1'); }
+    await elm.at('SH' + b.req); await only(elm, gmList(b.req)); await elm.at('CAF0');
+    let r; try { r = decodeGm(await elm.request(GM_READ, 30000), gmList(b.req)); } finally { if (!elm.dead && !elm.hung) await elm.at('CAF1'); }
     if (r.end && !r.errors.length) { b.ok = true; b.why = ''; b.codes = r.codes; }
     else b.why = r.errors.join('; ') || (r.codes.length ? 'список кодов оборвался' : 'блок не отдал список кодов');
   }
@@ -198,7 +226,7 @@ async function readCodes(elm, b) {
   Object.assign(b, { ok: false, codes: [], why: '' });
   let nrc = 0;
   for (const q of ['1902FF', '1902FF', '190209']) {
-    const r = await elm.request(q, 30000), ms = r.msgs[b.res] || [];
+    const r = await ask(elm, b, q), ms = r.msgs[b.res] || [];
     const good = ms.find(m => m[0] === 0x59 && m[1] === 2);
     if (good && !r.errors.length && good.length >= 3 && (good.length - 3) % 4 === 0) {
       for (let i = 3; i < good.length; i += 4) {
@@ -216,14 +244,16 @@ async function readCodes(elm, b) {
 }
 async function ident(elm, b) {
   if (b.gm) return;
+  await elm.at('ST32');
   for (const [did, key] of [['F197', 'name'], ['F187', 'part'], ['F195', 'soft']]) {
-    const m = findReply(await elm.request('22' + did), [0x62, ...bytes(did)], [b.res]);
+    const m = findReply(await ask(elm, b, '22' + did), [0x62, ...bytes(did)], [b.res]);
     if (m) b[key] = ascii(m).slice(0, 40);
   }
+  await elm.at('STFF');
 }
 async function probe(elm, req, rep) {
   await elm.at('SH' + req);
-  if (rep.gm) await elm.at('CRA' + gmRes(req));
+  if (rep.gm) await only(elm, gmRes(req));
   const r = await elm.request(rep.gm ? '3E' : '3E00');
   if (r.errors.length) rep.missed.push({ a: req, why: r.errors.join('; ') });
   return Object.keys(r.msgs).filter(i => i !== req && r.msgs[i].some(m => m[0] === 0x7E || (m[0] === 0x7F && m[1] === 0x3E)));
@@ -235,7 +265,7 @@ async function isGm(elm, vin) {
   if (/^(LGW|XZG)/.test(vin)) return false;
   if (!/^([1-3]G|XWF)/.test(vin) && vin.length === 17) return false;
   const b = { req: '7E0', res: '7E8' };
-  await readGm(elm, b); await functional(elm);
+  await elm.at('STFF'); await readGm(elm, b); await elm.at('ST32'); await functional(elm);
   return b.ok || /^[1-3]G/.test(vin);
 }
 function carName(vin, gm) {
@@ -244,12 +274,15 @@ function carName(vin, gm) {
   const y = 'ABCDEFGHJKLMNPRSTVWXY123456789'.indexOf(vin[9]);
   return (/^1GY[ST]/.test(vin) ? 'Cadillac Escalade' : /^(1G6|[13]GY)/.test(vin) ? 'Cadillac' : 'GM') + (y >= 0 && /[A-Z]/.test(vin[6] || '') ? ' ' + (2010 + y) : '');
 }
+// Обе машины работают по CAN 11 бит 500 кбит/с, поэтому сначала он, затем автоматический подбор.
+async function hello(elm, quick) {
+  for (const p of quick ? ['SP6'] : ['SP6', 'SP0']) { await elm.at(p); if (Object.keys((await elm.request('0100', 40000)).msgs).length) return true; }
+  return false;
+}
 // Быстрое знакомство при подключении: адаптер, напряжение, VIN.
-async function identify(elm) {
-  const a = await checkAdapter(elm), out = { ...a, car: '', vin: '' };
-  await elm.at('SP0');
-  const r = await elm.request('0100', 20000);
-  if (!Object.keys(r.msgs).length) return out;
+async function identify(elm, quick) {
+  const a = quick ? elm.info : await checkAdapter(elm), out = { ...a, car: '', vin: '' };
+  if (!(await hello(elm, quick))) return out;
   const v = findReply(await elm.request('0902'), [0x49, 2]);
   out.vin = v ? ascii(v).slice(-17) : ''; out.car = carName(out.vin, /^[1-3]G/.test(out.vin));
   return out;
@@ -258,16 +291,14 @@ async function fullScan(elm, rep, ui, ctl = {}, range = null) {
   const step = async (n, f) => { stopIf(ctl); ui.step(n); await f(); ui.done(n); };
   await step('adapter', async () => {
     const a = await checkAdapter(elm);
-    rep.adapter = a.name; rep.volt = a.volt; rep.lacks = a.missing;
+    rep.adapter = a.name; rep.volt = a.volt; rep.lacks = a.missing; rep.weak = a.weak;
   });
   await step('car', async () => {
-    await elm.at('SP0');
-    const r = await elm.request('0100', 20000);
-    if (!Object.keys(r.msgs).length) throw new ScanError('Машина не отвечает. Включите зажигание, проверьте, что адаптер вставлен до упора');
+    if (!(await hello(elm))) throw new ScanError('Машина не отвечает. Включите зажигание, проверьте, что адаптер вставлен до упора');
     rep.proto = (await elm.at('DPN', false)).join('').replace(/^A/, '');
     const v = findReply(await elm.request('0902'), [0x49, 2]);
     rep.vin = v ? ascii(v).slice(-17) : '';
-    if (rep.proto === '6') rep.gm = await isGm(elm, rep.vin);
+    rep.gm = rep.proto === '6' && !rep.lacks.length ? await isGm(elm, rep.vin) : /^[1-3]G/.test(rep.vin);
     rep.car = carName(rep.vin, rep.gm);
     ui.car && ui.car(rep.car);
     const s = findReply(await elm.request('0101'), [0x41, 1]);
@@ -299,7 +330,7 @@ async function fullScan(elm, rep, ui, ctl = {}, range = null) {
     for (const c of rep.gm ? ['CF240', 'CM7E0'] : ['CF700', 'CM700']) await elm.at(c);
     const busy = await elm.listen(ctl.listenMs ?? 2000, rep.gm ? /^2[45][0-9A-F]{3,17}$/ : undefined);
     rep.busy = [...busy].map(x => hx(x, 3));
-    await elm.at('ST19');
+    await elm.at('AT0', false); await elm.at('ST19');
     const taken = new Set(), group = new Set(), claims = {};
     for (const [n, a] of list.entries()) {
       stopIf(ctl); ui.progress((n + 1) / list.length, rep.blocks.length);
@@ -336,8 +367,9 @@ const isComplete = r => !!(r.finished && r.blocks.length && r.blocks.every(b => 
 async function engineOff(elm) {
   await functional(elm);
   const rpm = await pid(elm, '0C');
-  if (rpm === null) throw new ScanError('Не удалось убедиться, что двигатель заглушен. Стирание отменено');
-  if (rpm > 0) throw new ScanError('Двигатель работает. Заглушите его и повторите');
+  // soft: до самого действия дело не дошло, в машине ничего не изменилось
+  if (rpm === null) throw Object.assign(new ScanError('Не удалось убедиться, что двигатель заглушен. Включите зажигание и повторите'), { soft: true });
+  if (rpm > 0) throw Object.assign(new ScanError('Двигатель работает. Заглушите его, включите зажигание без пуска и повторите'), { soft: true });
 }
 // Стирает только в выбранных блоках, затем читает их заново и обновляет отчёт.
 async function clearSelected(elm, rep, ui, reqs, needObd) {
@@ -369,6 +401,7 @@ async function clearSelected(elm, rep, ui, reqs, needObd) {
   }
   await functional(elm);
   rep.obd = await readObd(elm); rep.cleared = true;
+  rep.clears.push({ at: new Date().toISOString(), blocks: res.blocks, obd: needObd ? { done: res.obdDone, after: [...rep.obd.saved.codes, ...rep.obd.pending.codes].map(c => c.code) } : null });
   ui.progress(1, targets.length);
   return res;
 }
@@ -376,8 +409,7 @@ async function clearSelected(elm, rep, ui, reqs, needObd) {
 async function retryFailed(elm, rep, ui) {
   await engineOff(elm);
   const again = rep.missed; rep.missed = [];
-  if (rep.gm === undefined) rep.gm = false;
-  await elm.at('ST32');
+  await elm.at('AT0', false); await elm.at('ST32');
   for (const m of again) { const ids = await probe(elm, m.a, rep); if (ids.length === 1 && !rep.blocks.some(b => b.res === ids[0])) rep.blocks.push({ req: m.a, res: ids[0], gm: !!rep.gm, ok: false, codes: [], why: '' }); }
   rep.lost = rep.lost.filter(i => !rep.blocks.some(b => b.res === i));
   await elm.at('STFF');
@@ -389,15 +421,18 @@ async function retryFailed(elm, rep, ui) {
 async function rereadBlock(elm, b) { await engineOff(elm); await elm.at('STFF'); await address(elm, b); await readUds(elm, b); await ident(elm, b); }
 // Команды, без которых нельзя опросить все блоки. Отказ виден сразу, ложное «OK» копии — нет.
 async function checkAdapter(elm) {
+  if (!elm.info) { await elm.link.write('ATI\r'); await pause(300); } // адаптер мог остаться занятым прошлой командой: прерываем её
   await elm.raw('ATZ', 10000);
   for (const c of ['E0', 'L0', 'S0', 'H1', 'CAF1']) await elm.at(c);
-  const missing = [];
-  for (const c of ['SP6', 'SH7E0', 'CRA7E8', 'AR', 'CF700', 'CM700', 'FCSH7E0', 'FCSD300000', 'FCSM1', 'FCSM0', 'STFF', 'SH7DF'])
-    if (!(await elm.at(c, false)).some(x => x.includes('OK'))) missing.push('AT' + c);
-  return { name: (await elm.at('I', false)).join(' '), volt: await voltage(elm), missing };
+  const test = async (...l) => { const no = []; for (const c of l) if (!(await elm.at(c, false)).some(x => x.includes('OK'))) no.push('AT' + c); return no; };
+  const missing = await test('SP6', 'SH7E0', 'CAF0', 'CAF1', 'CF700', 'CM700', 'ST32', 'SH7DF'); // замены этим командам нет
+  const al = await test('AL'), fc = await test('FCSH7E0', 'FCSD30000A', 'FCSM1', 'FCSM0');
+  elm.fc = !fc.length; // без этих команд длинные ответы собирает manual
+  await functional(elm);
+  return elm.info = { name: (await elm.at('I', false)).join(' '), volt: await voltage(elm), missing, weak: [...al, ...fc] };
 }
 // Журнал обмена для разбора сбоев. Ответ с VIN скрыт.
-const journal = elm => elm.log.map(([c, l]) => c + ' > ' + (c === '0902' ? '[VIN скрыт]' : l.join(' | '))).join('\n');
+const journal = elm => (elm.past ? elm.past + '\n--- новое подключение ---\n' : '') + elm.log.map(([c, l]) => c + ' > ' + (c === '0902' ? '[VIN скрыт]' : l.join(' | '))).join('\n');
 // Копит замеры: покой, просадка при пуске, работа генератора.
 function batteryStep(s, v, rpm) {
   if (v === null) return s;
@@ -405,6 +440,67 @@ function batteryStep(s, v, rpm) {
   else if (s.run === null) { if (rpm === 0 && s.min === null) s.rest = Math.max(s.rest ?? 0, v); if (s.rest !== null && v < s.rest - 0.7) s.min = Math.min(s.min ?? v, v); }
   return s;
 }
-const newReport = () => ({ date: new Date().toISOString(), finished: false, blocks: [], fails: [], missed: [], lost: [], values: {}, frame: {} });
+const newReport = () => ({ date: new Date().toISOString(), finished: false, blocks: [], fails: [], missed: [], lost: [], values: {}, frame: {}, clears: [] });
+const newBattery = () => ({ rest: null, min: null, run: null, n: 0, t0: 0 });
 
-if (typeof module !== 'undefined') module.exports = { Elm, ScanError, decode, dtcName, fullScan, clearSelected, retryFailed, rereadBlock, checkAdapter, journal, identify, carName, decodeGm, batteryStep, newReport, isComplete, readiness, supported, pid, voltage, functional, F, hx, bytes };
+// Ждёт включённого зажигания и заглушённого двигателя.
+async function waitReady(elm, ui, ctl) {
+  for (let n = 0; ; n++) {
+    stopIf(ctl);
+    const x = await identify(elm, n % 6 > 0), why = !x.car ? 'ignition' : (await pid(elm, '0C')) > 0 ? 'engine' : '';
+    if (ui.wait) ui.wait(why, x);
+    if (!why) return x;
+    await pause(ctl.waitMs ?? 2000);
+  }
+}
+// Вся проверка без участия человека. connect(n) открывает связь, n > 0 означает повтор после обрыва.
+async function autoCheck(connect, ui, ctl = {}) {
+  const score = r => (r.finished ? 1000 : 0) + (r.obd ? 1 : 0) + r.blocks.filter(b => b.ok).length;
+  for (let n = 0, best = null; ; n++) {
+    const rep = newReport(); let elm = null;
+    try {
+      elm = await connect(n); elm.past = best ? best.log : '';
+      await waitReady(elm, ui, ctl);
+      await fullScan(elm, rep, ui, ctl);
+      if (!isComplete(rep) && rep.blocks.length) { if (ui.note) ui.note('Дочитываю пропущенное'); await retryFailed(elm, rep, ui); }
+    } catch (e) {
+      if (!elm && !best) throw e;
+      rep.fails.push(e instanceof ScanError ? e.message : 'Сбой: ' + (e && e.message || e));
+    }
+    const log = elm ? journal(elm) : best.log;
+    if (!best || score(rep) >= score(best)) best = rep;
+    best.log = log;
+    if (ctl.stop || (elm && !elm.dead && !elm.hung) || n >= 2) return best;
+    if (ui.wait) ui.wait('link');
+    await pause(ctl.waitMs ?? 2000);
+  }
+}
+// Замер на заведённом двигателе. Пуск замечает сам, накопленное хранит в s, чтобы пережить обрыв связи при пуске.
+async function engineTest(elm, s, rep, ui, ctl = {}) {
+  const hold = ctl.holdMs ?? 20000, end = Date.now() + (ctl.limitMs ?? 900000);
+  await functional(elm);
+  elm.quiet = true;
+  try {
+    for (let lost = 0; ;) {
+      stopIf(ctl);
+      if (!s.t0 && Date.now() > end) throw new ScanError('Двигатель не завели, замер не сделан');
+      const v = await voltage(elm), rpm = await pid(elm, '0C');
+      batteryStep(s, v, rpm);
+      if (rpm === null) { if (++lost > 4) { lost = 0; await checkAdapter(elm); await hello(elm); await functional(elm); } } // просадка могла сбросить адаптер
+      else { lost = 0; if (rpm > 400) s.t0 = s.t0 || Date.now(); else if (!rpm) s.t0 = 0; }
+      const left = s.t0 ? Math.max(0, hold - (Date.now() - s.t0)) : null;
+      if (ui.engine) ui.engine({ ...s, left });
+      if (left === 0) break;
+      await pause(ctl.tickMs ?? 100);
+    }
+  } finally { elm.quiet = false; }
+  const out = { at: new Date().toISOString(), rest: s.rest ?? rep.volt, min: s.min, run: s.run, values: {}, codes: [], ok: false }, sup = await supported(elm);
+  for (const p of Object.keys(F)) if (sup.has(p)) { const v = await pid(elm, p); if (v !== null) out.values[p] = v; }
+  const o = await readObd(elm), was = new Set([...rep.obd.saved.codes, ...rep.obd.pending.codes].map(c => c.code));
+  out.ok = obdOk(o);
+  for (const [k, conf] of [['saved', true], ['pending', false]]) for (const c of o[k].codes)
+    if (!was.has(c.code) && !out.codes.some(x => x.code === c.code)) out.codes.push({ code: c.code, id: c.id, conf });
+  return out;
+}
+
+if (typeof module !== 'undefined') module.exports = { Elm, ScanError, decode, dtcName, fullScan, clearSelected, retryFailed, rereadBlock, checkAdapter, journal, identify, carName, decodeGm, batteryStep, newBattery, newReport, waitReady, autoCheck, engineTest, hello, isComplete, readiness, supported, pid, voltage, functional, F, hx, bytes };

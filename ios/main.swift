@@ -1,4 +1,4 @@
-// Оболочка для iPhone: показывает страницу и даёт ей соединение с адаптером ELM327 по Wi-Fi.
+// Оболочка для iPhone: показывает страницу, даёт ей соединение с адаптером ELM327 по Wi-Fi и сохраняет отчёты.
 import Network
 import UIKit
 import WebKit
@@ -13,10 +13,6 @@ final class Page: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavi
         view.backgroundColor = .systemGroupedBackground
         let config = WKWebViewConfiguration()
         config.userContentController.add(self, name: "obd")
-        if env["OBD_AUTORUN"] != nil {
-            config.userContentController.addUserScript(WKUserScript(
-                source: "window.OBD_AUTORUN = true", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        }
         web = WKWebView(frame: view.bounds, configuration: config)
         web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         web.scrollView.contentInsetAdjustmentBehavior = .never
@@ -26,6 +22,11 @@ final class Page: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavi
         view.addSubview(web)
         let page = Bundle.main.url(forResource: "index", withExtension: "html")!
         web.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+        #if targetEnvironment(simulator)
+        if let js = env["OBD_JS"] { // нажатия для автоматической проверки, в сборку для телефона не входит
+            Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.web.evaluateJavaScript(js, completionHandler: nil) }
+        }
+        #endif
     }
 
     // Наружу страница не ходит: разрешён только вложенный файл.
@@ -41,7 +42,10 @@ final class Page: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavi
         case "open": open()
         case "write": conn?.send(content: Data(data.utf8), completion: .contentProcessed { _ in })
         case "close": close()
-        case "share": share(data)
+        case "save", "send":
+            jobs.append(Job(name: (m["name"] as? String ?? "Отчёт").replacingOccurrences(of: "/", with: "-"),
+                            html: m["html"] as? String ?? "", log: m["log"] as? String ?? "", send: op == "send"))
+            if printer == nil { nextReport() }
         default: break
         }
     }
@@ -98,8 +102,40 @@ final class Page: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavi
         web.evaluateJavaScript("window.obdEvent(...\(args))", completionHandler: nil)
     }
 
-    private func share(_ text: String) {
-        let sheet = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+    // Отчёты готовятся по одному: PDF для чтения и текстовый журнал обмена рядом с ним.
+    private struct Job { let name, html, log: String; let send: Bool }
+    private var jobs: [Job] = []
+    private var printer: PdfPrinter?
+
+    private func nextReport() {
+        guard let job = jobs.first else { return }
+        let p = PdfPrinter()
+        printer = p
+        view.insertSubview(p.web, at: 0) // под страницей: вне экрана система может не отрисовать отчёт
+        p.make(job.html) { [weak self] pdf in
+            guard let self = self else { return }
+            p.web.removeFromSuperview()
+            self.jobs.removeFirst()
+            self.printer = nil
+            self.store(job, pdf)
+            self.nextReport()
+        }
+    }
+
+    private func store(_ job: Job, _ pdf: Data?) {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let file = dir.appendingPathComponent(job.name + (pdf == nil ? ".html" : ".pdf"))
+        let log = dir.appendingPathComponent(job.name + ", журнал.txt")
+        do {
+            try (pdf ?? Data(job.html.utf8)).write(to: file, options: .atomic)
+            if !job.log.isEmpty { try Data(job.log.utf8).write(to: log, options: .atomic) }
+            emit("saved", file.lastPathComponent)
+        } catch {
+            return emit("unsaved", error.localizedDescription)
+        }
+        guard job.send else { return }
+        let items = [file, log].filter { FileManager.default.fileExists(atPath: $0.path) }
+        let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
         sheet.popoverPresentationController?.sourceView = view
         present(sheet, animated: true)
     }
@@ -113,6 +149,55 @@ final class Page: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavi
         a.addAction(UIAlertAction(title: "Сохранить", style: .default) { _ in completionHandler(a.textFields?.first?.text ?? "") })
         present(a, animated: true)
     }
+}
+
+// Превращает страницу отчёта в PDF формата A4. Если не вышло, возвращает nil, и отчёт сохраняется как HTML.
+final class PdfPrinter: NSObject, WKNavigationDelegate {
+    private final class A4: UIPrintPageRenderer {
+        override var paperRect: CGRect { CGRect(x: 0, y: 0, width: 595, height: 842) }
+        override var printableRect: CGRect { paperRect.insetBy(dx: 34, dy: 34) }
+    }
+    let web: WKWebView
+    private var done: ((Data?) -> Void)?
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        web = WKWebView(frame: CGRect(x: 0, y: 0, width: 595, height: 842), configuration: config)
+        super.init()
+        web.navigationDelegate = self
+    }
+
+    func make(_ html: String, done: @escaping (Data?) -> Void) {
+        self.done = done
+        web.loadHTMLString(html, baseURL: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.finish(nil) }
+    }
+
+    private func finish(_ pdf: Data?) {
+        let f = done
+        done = nil
+        f?(pdf)
+    }
+
+    func webView(_ w: WKWebView, didFinish navigation: WKNavigation!) {
+        let pages = A4(), out = NSMutableData()
+        pages.addPrintFormatter(w.viewPrintFormatter(), startingAtPageAt: 0)
+        let count = pages.numberOfPages
+        guard count > 0 else { return finish(nil) }
+        UIGraphicsBeginPDFContextToData(out, pages.paperRect, nil)
+        pages.prepare(forDrawingPages: NSRange(location: 0, length: count))
+        for i in 0..<count {
+            UIGraphicsBeginPDFPage()
+            pages.drawPage(at: i, in: pages.paperRect)
+        }
+        UIGraphicsEndPDFContext()
+        finish(out as Data)
+    }
+
+    func webView(_ w: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(nil) }
+    func webView(_ w: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finish(nil) }
+    func webViewWebContentProcessDidTerminate(_ w: WKWebView) { finish(nil) }
 }
 
 final class AppDelegate: UIResponder, UIApplicationDelegate {
