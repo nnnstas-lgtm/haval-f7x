@@ -11,9 +11,11 @@ jobs:
       - run: ios/build.sh iphonesimulator
       - name: Симулятор iOS 16.4
         run: |
-          df -h /
-          sudo xcodebuild -downloadPlatform iOS -buildVersion 16.4 | tail -5
-          xcrun simctl list runtimes
+          have() { xcrun simctl list runtimes | grep 'iOS 16.4'; }
+          xcrun simctl list runtimes # будит службу симуляторов: без этого скачивание не начинается
+          xcodebuild -downloadPlatform iOS -buildVersion 16.4 | tail -5 || true
+          have || xcodes runtimes install 'iOS 16.4' || true
+          have
       - name: Проверка на iPhone X
         run: |
           id=$(xcrun simctl create x com.apple.CoreSimulator.SimDeviceType.iPhone-X com.apple.CoreSimulator.SimRuntime.iOS-16-4)
