@@ -24,6 +24,6 @@
 
 Сборка страницы: `python3 iphone/build.py`.
 Проверки: `node --test iphone/tests/core.test.js` и `node iphone/tests/ui.js` (нужны Chrome и пакет puppeteer-core). `ios/print.js` печатает отчёт на Mac тем же движком, что в iPhone.
-Приложение собирает GitHub Actions (`.github/workflows/ios.yml`): файл `CarCheck.ipa` без подписи. Там же `ios/check.sh` прогоняет его в симуляторе с имитацией адаптера. `.github/workflows/iphone-x.yml` повторяет прогон на iPhone X с iOS 16.4, запуск вручную.
+Приложение собирает GitHub Actions (`.github/workflows/ios.yml`): файл `CarCheck.ipa` без подписи. Там же `ios/check.sh` прогоняет его в симуляторе с имитацией адаптера. `.github/workflows/iphone-x.yml` повторяет прогон на iPhone X с iOS 16.4, `iphone-13.yml` на iPhone 13 с iOS 26 и 27, запуск вручную.
 
 База кодов: https://github.com/Wal33D/dtc-database (MIT, лицензия в `data/`).

@@ -1,0 +1,35 @@
+# Прогон на iPhone 13 с iOS 26 и 27. Берётся такая же сборка, как для телефона: Xcode 16.4 на macos-15. Запуск вручную.
+name: iPhone 13
+on: workflow_dispatch
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: ios/build.sh iphonesimulator && tar -czf app.tgz ios/build/iphonesimulator
+      - uses: actions/upload-artifact@v4
+        with: { name: app, path: app.tgz }
+  check:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: { include: [{ ios: 26, os: macos-15 }, { ios: 27, os: xcode-27 }] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: app }
+      - name: Проверка на iPhone 13
+        run: |
+          tar -xzf app.tgz
+          # самая новая из установленных систем, в которой есть iPhone 13
+          for rt in $(xcrun simctl list runtimes | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-${{ matrix.ios }}[0-9-]*' | sort -rVu); do
+            id=$(xcrun simctl create x com.apple.CoreSimulator.SimDeviceType.iPhone-13 "$rt") && break
+          done
+          ios/check.sh "$id"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "iPhone13-iOS${{ matrix.ios }}", path: shots }
