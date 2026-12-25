@@ -19,6 +19,7 @@ const app = make => `(()=>{let car,n=0;window.__ops=[];window.__files=[];window.
  if(m.op==='close')car=null;if(m.op==='write'&&car)car.write(m.data);
  if(m.op==='save'||m.op==='send'){__files.push(m);setTimeout(()=>obdEvent('saved',m.name+'.pdf'),20)}}}}}})()`;
 (async () => {
+  fs.mkdirSync(OUT, { recursive: true });
   if (!srv.listening) await new Promise(r => srv.once('listening', r));
   const url = 'http://127.0.0.1:' + srv.address().port, prof = fs.mkdtempSync(path.join(os.tmpdir(), 'obd-prof-'));
   const b = await pp.launch({ executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, userDataDir: prof }), errs = [];
@@ -34,7 +35,7 @@ const app = make => `(()=>{let car,n=0;window.__ops=[];window.__files=[];window.
   const jobs = {
     async safari() { const p = await open(noBt); await has(p, 'Откройте страницу в Bluefy'); assert(await p.$eval('#go', e => e.disabled)); await fits(p); await shot(p, '1home'); },
     async demo() { const p = await open(noBt + ';' + share); await clk(p, 'demo'); await has(p, 'Идёт проверка'); await shot(p, '2scan', false); await has(p, RES); await has(p, 'Теперь заведите двигатель'); await fits(p); await shot(p, '3result');
-      await has(p, 'Двигатель работает, измеряю'); await has(p, DONE); await shot(p, '3engine'); await clk(p, 'share'); await p.waitForFunction(() => __shared.length);
+      await has(p, 'Двигатель работает, измеряю'); await has(p, DONE); await shot(p, '3engine'); await no(p, '16V651'); await clk(p, 'share'); await p.waitForFunction(() => __shared.length);
       const [name, type, html] = await p.evaluate(() => __shared[0]); assert.match(name, /^ДЕМО Отчёт Haval Great Wall \d{4}-\d\d-\d\d \d\d-\d\d\.html$/); assert.equal(type, 'text/html'); fs.writeFileSync(OUT + '/report.html', html);
       await clk(p, 'live'); await has(p, 'Обороты'); await shot(p, '4live'); await clk(p, 'back'); await has(p, RES);
       await p.evaluate(() => document.querySelector('[data-b="2"]').click()); await has(p, 'Все записи: 2'); await has(p, 'статус'); await shot(p, '8block');
@@ -60,7 +61,17 @@ const app = make => `(()=>{let car,n=0;window.__ops=[];window.__files=[];window.
     async permanent() { const p = await open(app("()=>new FakeCar({gm:true,saved:'',permanent:'0442',ecus:{'7E0':{res:'7E8',codes:''}}})")); await has(p, RES); await has(p, 'P0442'); await has(p, 'сканером не стирается'); assert(!(await p.$('#clear'))); assert(await p.evaluate(() => __files[0].html.includes('сканером не стирается'))); },
     async clearLost() { const p = await open(app("n=>{const c=new FakeCar();let k=0;c.onCommand=(s,x)=>{if(x==='14FFFFFF'&&++k===2)c.onClose()};return c}")); await has(p, RES); await clk(p, 'clear'); await has(p, 'Стереть ошибки?'); assert(await p.$eval('#c1', e => e.checked)); await p.click('#c2'); await clk(p, 'all'); await clk(p, 'yes'); await has(p, 'Не завершено'); await has(p, 'Запустите проверку заново');
       const h = await p.evaluate(() => __files[__files.length - 1]); assert.match(h.name, /после стирания$/); assert(h.html.includes('не удалось перепроверить') && h.html.includes('итог неизвестен') && h.html.includes('Прочитано не всё')); },
-    async escalade() { const p = await open(noBt); await clk(p, 'demo2'); await has(p, 'Cadillac Escalade 2016'); await has(p, '4\u00a0из\u00a04'); await has(p, DONE); await has(p, 'Зарядка от генератора'); await fits(p); await shot(p, '3escalade'); },
+    async escalade() { const p = await open(noBt); await clk(p, 'demo2'); await has(p, 'Cadillac Escalade 2016'); await has(p, '4\u00a0из\u00a04'); await has(p, DONE); await has(p, 'Зарядка от генератора'); await fits(p); await shot(p, '3escalade');
+      await has(p, 'левого переднего колеса'); await has(p, 'неправдоподобные показания'); await has(p, '16V651'); await has(p, 'выньте адаптер'); },
+    // Один и тот же код у GM и у Haval значит разное: у GM своя таблица, у Haval общий стандарт.
+    async gmCodes() { const p = await open(noBt), x = await p.evaluate(() => Object.fromEntries(['C00355A', 'B00120D', 'C056171', 'B137006', 'C007700', 'P1258', 'P1200', 'P0301', 'U2105', 'B3F1104', 'C0035', 'B1000'].flatMap(c => [true, false].map(g => [(g ? 'gm ' : 'haval ') + c, { ...explain(c, g), ...advise(c, g), word: levelText({ code: c, gm: g, level: advise(c, g).level }) }]))));
+      const is = (k, f, re) => assert.match(String([].concat(x[k][f]).join(' ')), re, k + ' ' + f);
+      is('gm C00355A', 'title', /^Датчик скорости левого переднего колеса$/); is('gm C00355A', 'sub', /^неправдоподобные показания$/); is('gm C00355A', 'en', /Left Front.*Escalade 2009/); is('gm C00355A', 'steps', /ступичный подшипник.*PIT5569/); assert.equal(x['gm C0035'].sub, null);
+      is('haval C0035', 'title', /переднего правого колеса/); assert.doesNotMatch(x['haval C0035'].steps.join(), /PIT/); assert.doesNotMatch(x['haval C0035'].en, /Источник/);
+      is('gm B00120D', 'title', /подушка водителя, ступень 1/); is('gm B00120D', 'sub', /сопротивление выше нормы/); is('gm B00120D', 'steps', /розетки 12 В.*PIT5564/); assert.equal(x['gm B00120D'].level, 2); assert.equal(x['haval B00120D'].level, 1);
+      is('gm C056171', 'title', /из-за данных другого блока/); is('gm C056171', 'steps', /^Неверные данные прислал другой блок/); is('gm B137006', 'steps', /отключите аккумулятор на 30 секунд/); assert.doesNotMatch(x['haval B137006'].steps.join(), /30 секунд/);
+      is('gm C007700', 'title', /^Код GM без расшифровки/); is('gm C007700', 'en', /По общему стандарту: «Низкое давление в шине»/); is('haval C007700', 'title', /^Низкое давление в шине$/); is('gm P1258', 'title', /перегрет/); assert.equal(x['gm P1258'].level, 3); is('gm P1200', 'en', /старый список Cadillac, для этой машины не подтверждён/);
+      is('gm P0301', 'title', /^Пропуски зажигания в цилиндре 1$/); is('gm U2105', 'title', /^Нет связи с блоком двигателя$/); is('gm B3F1104', 'title', /Открытой расшифровки нет/); is('gm B3F1104', 'sub', /^обрыв цепи$/); is('gm B3F1104', 'word', /неизвестна/); is('gm B1000', 'word', /^Проверьте$/); is('haval B1000', 'title', /Заводской код производителя/); is('haval B1000', 'word', /неизвестна/); },
     // Полный автомат в приложении: ни одного нажатия до готового отчёта.
     async native() { const p = await open(app('n=>n<2?null:n>2?new FakeCar({gm:true}):scenario(new FakeCar({gm:true}))')); await has(p, 'Ищу адаптер'); await shot(p, '1native'); await has(p, 'Включите зажигание'); await has(p, 'Заглушите двигатель'); await has(p, RES); await has(p, 'Отчёт сохранён в iPhone'); await has(p, DONE); await shot(p, '3native');
       const f = await p.evaluate(() => __files.map(x => [x.op, x.name, x.html.length, x.log.length, x.html.includes('Зарядка от генератора'), /1GYS4/.test(x.html + x.log)])); assert.equal(f.length, 2); assert(f.every(x => x[0] === 'save' && x[2] > 5000 && x[3] > 1000 && !x[5])); assert.deepEqual(f.map(x => x[4]), [false, true]); assert.equal(f[0][1], f[1][1]); assert.match(f[0][1], /^Отчёт Cadillac Escalade 2016 \d{4}/);

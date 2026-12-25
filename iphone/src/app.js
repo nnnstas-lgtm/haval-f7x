@@ -165,7 +165,7 @@ function collect(r) { // один код в одном блоке показыв
   for (const [k, conf] of [['saved', true], ['pending', false], ['permanent', true]]) for (const c of (r.obd ? r.obd[k].codes : []))
     if (!out.some(x => x.code.slice(0, 5) === c.code)) out.push({ code: c.code, now: null, conf, perm: k === 'permanent', gm: r.gm, where: c.id === '7E9' || c.id === '7EA' ? 'Коробка передач' : c.id === '7E8' ? 'Двигатель' : 'Блок ' + c.id, req: '' });
   for (const c of r.engine ? r.engine.codes : []) if (!out.some(x => x.code.slice(0, 5) === c.code)) out.push({ code: c.code, now: null, conf: c.conf, gm: r.gm, where: AFTER, req: '' });
-  return out.map(x => ({ ...x, ...advise(x.code) })).sort((a, b) => b.level - a.level || (b.now === true) - (a.now === true));
+  return out.map(x => ({ ...x, ...advise(x.code, x.gm) })).sort((a, b) => b.level - a.level || (b.now === true) - (a.now === true));
 }
 const title = b => notes.get('blocks')[b.req] || b.name || blockName(b.req);
 const blockName = q => ({ '7E0': 'Двигатель', '7E1': 'Коробка передач', '7E2': 'Коробка передач', '241': 'Кузов (BCM)', '243': 'Тормоза (ABS)', '247': 'Подушки безопасности', '24B': 'Передняя камера' }[q] || 'Блок ' + q);
@@ -200,6 +200,8 @@ function plan(r, f, can) {
   else if (r.blocks.some(b => !b.ok) || r.missed.length) out.push(can ? 'Нажмите «Дочитать пропущенное». Что не прочитается, проверьте сканером в сервисе.' : 'Непрочитанное проверьте сканером в сервисе.');
   if (f.length) out.push('Пройдите шаги по каждой ошибке сверху вниз.', 'После ремонта сотрите ошибки, проедьте и проверьте ещё раз.');
   if (!out.length) out.push('Ничего срочного нет. Повторите проверку перед дальней поездкой.');
+  if (/Escalade 201[5-7]/.test(r.car)) out.push('Проверьте VIN на nhtsa.gov/recalls: был отзыв 16V651. Из-за ошибки в программе подушки и натяжители ремней могут не сработать, блок перепрошивают.');
+  if (can) out.push('В конце выньте адаптер: он разряжает аккумулятор и может вызвать ложные ошибки.');
   return out;
 }
 // Что изменилось с прошлой проверки этой же машины.

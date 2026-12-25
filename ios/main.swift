@@ -128,6 +128,7 @@ final class Page: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavi
         let log = dir.appendingPathComponent(job.name + ", журнал.txt")
         do {
             try (pdf ?? Data(job.html.utf8)).write(to: file, options: .atomic)
+            if pdf != nil { try? FileManager.default.removeItem(at: dir.appendingPathComponent(job.name + ".html")) } // замена прошлой неудачной попытки
             if !job.log.isEmpty { try Data(job.log.utf8).write(to: log, options: .atomic) }
             emit("saved", file.lastPathComponent)
         } catch {
@@ -171,7 +172,7 @@ final class PdfPrinter: NSObject, WKNavigationDelegate {
     func make(_ html: String, done: @escaping (Data?) -> Void) {
         self.done = done
         web.loadHTMLString(html, baseURL: nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.finish(nil) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in self?.finish(nil) }
     }
 
     private func finish(_ pdf: Data?) {

@@ -23,6 +23,6 @@ for kind in haval gm; do
 done
 xcrun simctl launch --terminate-running-process "$id" $app; sleep 4; xcrun simctl io "$id" screenshot shots/home.png
 cp -R "$(xcrun simctl get_app_container "$id" $app data)/Documents" shots/; ls -la shots/Documents
-[ "$(ls shots/Documents/*.pdf | wc -l)" -eq 2 ]; [ "$(ls shots/Documents/*журнал.txt | wc -l)" -eq 2 ]
-for f in shots/Documents/*.pdf; do swift ios/pdftext.swift "$f"; done > shots/pdf.txt
-for w in 'P030100' 'Зарядка от генератора' '14,1' 'C00355A' 'Cadillac Escalade 2016' 'Границы проверки'; do grep -q "$w" shots/pdf.txt || { echo "нет в отчёте: $w"; exit 1; }; done
+[ "$(ls shots/Documents/*.pdf | wc -l)" -eq 2 ]; [ "$(ls shots/Documents | grep -c html)" -eq 0 ]; [ "$(ls shots/Documents/*журнал.txt | wc -l)" -eq 2 ]
+for f in shots/Documents/*.pdf; do swift ios/pdftext.swift "$f"; done | tr '\n' ' ' > shots/pdf.txt # без переносов: фраза может занять две строки
+for w in 'P030100' 'Зарядка от генератора' '14,1' 'C00355A' 'левого переднего колеса' 'неправдоподобные показания' '16V651' 'Cadillac Escalade 2016' 'Границы проверки'; do grep -q "$w" shots/pdf.txt || { echo "нет в отчёте: $w"; exit 1; }; done
