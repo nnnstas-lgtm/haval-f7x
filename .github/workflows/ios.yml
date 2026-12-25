@@ -1,0 +1,29 @@
+name: iPhone
+on: { push: { branches: [main] }, workflow_dispatch: {} }
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: ios/build.sh iphoneos & a=$!; ios/build.sh iphonesimulator & b=$!; wait $a; wait $b
+      - name: Проверка в симуляторе
+        run: |
+          id=$(xcrun simctl list devices available | grep -E 'iPhone (16|15|17)' | head -1 | grep -oE '[0-9A-F-]{36}')
+          xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" >/dev/null
+          xcrun simctl install "$id" ios/build/iphonesimulator/CarCheck.app
+          mkdir -p shots
+          for kind in haval gm; do
+            node ios/fake-adapter.js $kind shots/$kind.log & server=$!
+            sleep 1
+            export SIMCTL_CHILD_OBD_HOST=127.0.0.1 SIMCTL_CHILD_OBD_AUTORUN=1
+            xcrun simctl launch --terminate-running-process "$id" app.obd.carcheck
+            n=0; until [ $n -ge 60 ] || { [ $kind = gm ] && grep -q '^243 03A98112' shots/gm.log; } || { [ $kind = haval ] && grep -q '^7E1 22F195' shots/haval.log; }; do sleep 2; n=$((n+1)); done
+            sleep 4; xcrun simctl io "$id" screenshot shots/$kind.png
+            kill $server
+            [ $n -lt 60 ]
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: CarCheck, path: "ios/build/CarCheck.ipa\nshots" }
