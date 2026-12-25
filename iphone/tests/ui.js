@@ -7,6 +7,8 @@ const share = "window.__shared=[];navigator.canShare=()=>true;navigator.share=as
 // Часы и долгие паузы страницы идут в 8 раз быстрее: замер длится 2,5 с вместо 20.
 const fast = 'const real=Date.now.bind(Date),t0=real(),st=setTimeout;Date.now=()=>t0+(real()-t0)*8;window.setTimeout=(f,ms,...a)=>st(f,ms>=400?ms/8:ms,...a);';
 const noShare = 'navigator.canShare=undefined;';
+// Журнал коротких сообщений: на занятом компьютере опрос экрана их пропускает.
+const diary = "window.__was=[];new MutationObserver(()=>{for(const i of ['auto','ask','car','eng']){const e=document.getElementById(i),t=e&&!e.hidden&&e.textContent;if(t&&!__was.includes(t))__was.push(t)}}).observe(document,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['hidden']});";
 // Адаптер Bluetooth: пакеты не длиннее 20 байт.
 const ble = make => `(()=>{let n=0;const L={};const nt={properties:{notify:true},addEventListener:(e,f)=>L.n=f,startNotifications:async()=>{}};
  const w={properties:{writeWithoutResponse:true},writeValueWithoutResponse:async d=>{if(d.length>20)throw Error('long');__car.write(new TextDecoder().decode(d))}};
@@ -26,16 +28,17 @@ const app = make => `(()=>{let car,n=0;window.__ops=[];window.__files=[];window.
   const open = async (pre, dark) => {
     const p = await (await b.createBrowserContext()).newPage(); p.on('pageerror', e => errs.push(e.message)); p.on('console', m => m.type() === 'error' && errs.push(m.text()));
     await p.setViewport({ width: 390, height: 844, deviceScaleFactor: 1, isMobile: true, hasTouch: true }); if (dark) await p.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: 'dark' }]);
-    await p.evaluateOnNewDocument(`{${fast}}`); if (pre) await p.evaluateOnNewDocument(pre); await p.goto(url); return p; };
+    await p.evaluateOnNewDocument(`{${fast}}` + diary); if (pre) await p.evaluateOnNewDocument(pre); await p.goto(url); return p; };
   const has = (p, t, ms = 25000) => p.waitForFunction(t => document.body.innerText.includes(t), { timeout: ms, polling: 50 }, t).catch(() => { throw Error('нет текста: ' + t); });
+  const had = (p, t) => p.waitForFunction(t => __was.some(x => x.includes(t)), { timeout: 25000, polling: 50 }, t).catch(() => { throw Error('не показано: ' + t); });
   const no = async (p, t) => assert(!(await p.evaluate(t => document.body.innerText.includes(t), t)), 'лишний текст: ' + t);
   const shot = (p, n, fullPage = true) => p.screenshot({ path: `${OUT}/${n}.png`, fullPage });
   const fits = async p => assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'шире экрана');
   const clk = (p, id) => p.evaluate(i => document.getElementById(i).click(), id), RES = 'Что делать сейчас', DONE = 'Новых ошибок после пуска нет';
   const jobs = {
     async safari() { const p = await open(noBt); await has(p, 'Откройте страницу в Bluefy'); assert(await p.$eval('#go', e => e.disabled)); await fits(p); await shot(p, '1home'); },
-    async demo() { const p = await open(noBt + ';' + share); await clk(p, 'demo'); await has(p, 'Идёт проверка'); await shot(p, '2scan', false); await has(p, RES); await has(p, 'Теперь заведите двигатель'); await fits(p); await shot(p, '3result');
-      await has(p, 'Двигатель работает, измеряю'); await has(p, DONE); await shot(p, '3engine'); await no(p, '16V651'); await clk(p, 'share'); await p.waitForFunction(() => __shared.length);
+    async demo() { const p = await open(noBt + ';' + share); await clk(p, 'demo'); await has(p, 'Идёт проверка'); await shot(p, '2scan', false); await has(p, RES); await had(p, 'Теперь заведите двигатель'); await fits(p); await shot(p, '3result');
+      await had(p, 'Двигатель работает, измеряю'); await has(p, DONE); await shot(p, '3engine'); await no(p, '16V651'); await clk(p, 'share'); await p.waitForFunction(() => __shared.length);
       const [name, type, html] = await p.evaluate(() => __shared[0]); assert.match(name, /^ДЕМО Отчёт Haval Great Wall \d{4}-\d\d-\d\d \d\d-\d\d\.html$/); assert.equal(type, 'text/html'); fs.writeFileSync(OUT + '/report.html', html);
       await clk(p, 'live'); await has(p, 'Обороты'); await shot(p, '4live'); await clk(p, 'back'); await has(p, RES);
       await p.evaluate(() => document.querySelector('[data-b="2"]').click()); await has(p, 'Все записи: 2'); await has(p, 'статус'); await shot(p, '8block');
@@ -45,12 +48,12 @@ const app = make => `(()=>{let car,n=0;window.__ops=[];window.__files=[];window.
       await p.evaluate(() => { link.rpm = 700; }); await clk(p, 'yes'); await has(p, 'Пока нельзя'); await has(p, 'ничего не изменилось'); await p.evaluate(() => { link.rpm = 0; }); await clk(p, 'back'); await has(p, RES);
       await clk(p, 'clear'); await has(p, 'Стереть ошибки?'); await p.click('#c1'); await p.click('#c2'); await clk(p, 'all'); await clk(p, 'yes'); await has(p, 'Стёрто не всё'); await has(p, 'вернулись: B123411'); await shot(p, '6after');
       await clk(p, 'res'); await clk(p, 'share'); await p.waitForFunction(() => __shared.length > 1); const after = await p.evaluate(() => __shared[1][2]); fs.writeFileSync(OUT + '/report-clear.html', after); assert(!after.includes('Когда появилась') && after.includes('выключена') && !after.includes('новых нет')); assert(html.includes('Когда появилась P0301') && html.includes('новых нет')); assert.equal(await p.evaluate(() => store.get().length), 0); },
-    async ble() { const p = await open(ble('()=>scenario(new FakeCar())') + ';' + noShare, true); await clk(p, 'go'); await has(p, 'Включите зажигание'); await shot(p, '2wait', false); await has(p, 'Заглушите двигатель'); await has(p, RES); await no(p, 'Демо'); await has(p, 'Двигатель работает, измеряю'); await shot(p, '7dark');
+    async ble() { const p = await open(ble('()=>scenario(new FakeCar())') + ';' + noShare, true); await clk(p, 'go'); await had(p, 'Включите зажигание'); await shot(p, '2wait', false); await had(p, 'Заглушите двигатель'); await has(p, RES); await no(p, 'Демо'); await had(p, 'Двигатель работает, измеряю'); await shot(p, '7dark');
       const t = await p.evaluate(() => text(store.get()[0]) + reportHtml(store.get()[0], true)); assert(!t.includes('LGWTEST') && !t.includes('4C4757')); assert(t.includes('P0301')); await has(p, DONE); assert.equal(await p.evaluate(() => store.get().length), 1); assert(await p.evaluate(() => store.get()[0].engine.run > 13));
       await clk(p, 'share'); await has(p, 'скопируйте текст'); await clk(p, 'home'); await has(p, 'Прошлые проверки'); await p.evaluate(() => document.querySelector('[data-h]').click()); await has(p, 'Назад'); await has(p, 'Зарядка от генератора'); assert(!(await p.$('#clear'))); },
     async clean() { const p = await open(ble("()=>new FakeCar({ecus:{'7E0':{res:'7E8',name:'<img src=x onerror=alert(1)>',codes:''}},saved:''})")); await clk(p, 'go'); await has(p, 'Ошибок в прочитанных блоках нет'); assert(!(await p.$('img'))); assert(!(await p.$('#clear')));
       assert(!(await p.evaluate(() => reportHtml(store.get()[0]).includes('<img')))); },
-    async lost() { const p = await open(ble("()=>new FakeCar({dieAt:'750'})")); await clk(p, 'go'); await has(p, 'Связь пропала'); await has(p, 'Прочитано не всё'); await has(p, 'Связь с адаптером потеряна'); assert(!(await p.$('#clear'))); },
+    async lost() { const p = await open(ble("()=>new FakeCar({dieAt:'750'})")); await clk(p, 'go'); await had(p, 'Связь пропала'); await has(p, 'Прочитано не всё'); await has(p, 'Связь с адаптером потеряна'); assert(!(await p.$('#clear'))); },
     async back() { const p = await open(ble("n=>new FakeCar(n===1?{dieAt:'750'}:{})")); await clk(p, 'go'); await has(p, RES); await has(p, '4\u00a0из\u00a04'); await no(p, 'Прочитано не всё'); },
     async glitch() { const p = await open(ble("()=>new FakeCar({glitch:'733'})")); await clk(p, 'go'); await has(p, RES); await has(p, '4\u00a0из\u00a04'); assert(!(await p.$('#retry')));
       p.once('dialog', d => d.accept('Концевик <b>двери</b>')); await p.evaluate(() => document.querySelector('[data-note=B123411]').click()); await has(p, 'Концевик <b>двери</b>'); },
@@ -74,14 +77,14 @@ const app = make => `(()=>{let car,n=0;window.__ops=[];window.__files=[];window.
       is('gm P0301', 'title', /^Пропуски зажигания в цилиндре 1$/); is('gm U2105', 'title', /^Нет связи с блоком двигателя$/); is('gm B3F1104', 'title', /Открытой расшифровки нет/); is('gm B3F1104', 'sub', /^обрыв цепи$/); is('gm B3F1104', 'word', /неизвестна/); is('gm B1000', 'word', /^Проверьте$/); is('haval B1000', 'title', /Заводской код производителя/); is('haval B1000', 'word', /неизвестна/);
       for (const [k, n] of Object.entries({ 'gm P2101': 2, 'haval P2101': 2, 'haval P0128': 1, 'gm P1516': 2, 'gm P182E': 2, 'gm P1761': 1, 'gm P16F0': 2, 'gm P1629': 1, 'gm U2105': 2, 'gm C1121': 3, 'gm P124A': 2 })) assert.equal(x[k].level, n, k);
       is('gm P2101', 'steps', /ограничить тягу/); is('gm P182E', 'steps', /коробку/); is('gm P1629', 'steps', /второй ключ/); assert.doesNotMatch(x['gm B0005'].steps.join(), /подушек/); },
-    // Полный автомат в приложении: ни одного нажатия до готового отчёта.
-    async native() { const p = await open(app('n=>n<2?null:n>2?new FakeCar({gm:true}):scenario(new FakeCar({gm:true}))')); await has(p, 'Ищу адаптер'); await shot(p, '1native'); await has(p, 'Включите зажигание'); await has(p, 'Заглушите двигатель'); await has(p, RES); await has(p, 'Отчёт сохранён в iPhone'); await has(p, DONE); await shot(p, '3native');
+    // Полный автомат в приложении: ни одного нажатия до готового отчёта. Адаптер появляется, когда тест уже увидел поиск.
+    async native() { const p = await open(app('()=>!window.__near?null:__near++>1?new FakeCar({gm:true}):scenario(new FakeCar({gm:true}))')); await has(p, 'Ищу адаптер'); await shot(p, '1native'); await p.evaluate(() => { window.__near = 1; }); await had(p, 'Включите зажигание'); await had(p, 'Заглушите двигатель'); await has(p, RES); await has(p, 'Отчёт сохранён в iPhone'); await has(p, DONE); await shot(p, '3native');
       const f = await p.evaluate(() => __files.map(x => [x.op, x.name, x.html.length, x.log.length, x.html.includes('Зарядка от генератора'), /1GYS4/.test(x.html + x.log)])); assert.equal(f.length, 2); assert(f.every(x => x[0] === 'save' && x[2] > 5000 && x[3] > 1000 && !x[5])); assert.deepEqual(f.map(x => x[4]), [false, true]); assert.equal(f[0][1], f[1][1]); assert.match(f[0][1], /^Отчёт Cadillac Escalade 2016 \d{4}/);
       await clk(p, 'share'); await p.waitForFunction(() => __files.some(x => x.op === 'send')); const t = await p.evaluate(() => __car.sent.filter(x => /^(04|10|14|2E|11)/.test(x[1])).length); assert.equal(t, 0);
       await clk(p, 'home'); await has(p, 'Подключено.'); await new Promise(r => setTimeout(r, 1500)); await no(p, 'Идёт проверка'); assert.equal(await p.evaluate(() => $('go').hidden), false); await clk(p, 'go'); await has(p, 'Идёт проверка'); },
-    async nativeBack() { const p = await open(app("n=>new FakeCar(n===1?{dieAt:'750'}:{})")); await has(p, 'Haval / Great Wall'); await has(p, 'Связь пропала'); await has(p, '4\u00a0из\u00a04'); await no(p, 'Прочитано не всё'); },
+    async nativeBack() { const p = await open(app("n=>new FakeCar(n===1?{dieAt:'750'}:{})")); await had(p, 'Haval / Great Wall'); await had(p, 'Связь пропала'); await has(p, '4\u00a0из\u00a04'); await no(p, 'Прочитано не всё'); },
     async nativeStop() { const p = await open(app('()=>new FakeCar({off:99})')); await has(p, 'Включите зажигание'); await clk(p, 'stop'); await has(p, 'Проверка остановлена'); await has(p, 'машина молчит'); await no(p, 'Идёт проверка'); },
-    async nativeCrank() { const p = await open(app("n=>{const c=new FakeCar(n===1?{}:{rpm:800,volt:'14.0V'});if(n===1){let k=0,r=0;c.onCommand=(s,x)=>{if(x==='1902FF')r=1;if(r&&x==='ATRV'&&++k===9)c.dieAt=c.sh}}return c}")); await has(p, RES); await has(p, 'Связь пропала'); await has(p, DONE, 40000); await has(p, '14\u00a0В'); } };
+    async nativeCrank() { const p = await open(app("n=>{const c=new FakeCar(n===1?{}:{rpm:800,volt:'14.0V'});if(n===1){let k=0,r=0;c.onCommand=(s,x)=>{if(x==='1902FF')r=1;if(r&&x==='ATRV'&&++k===9)c.dieAt=c.sh}}return c}")); await has(p, RES); await had(p, 'Связь пропала'); await has(p, DONE, 40000); await has(p, '14\u00a0В'); } };
   const list = Object.entries(jobs).filter(([k]) => !ONLY || ONLY.split(',').includes(k)), t0 = Date.now();
   const took = [], rs = await Promise.allSettled(list.map(([, f], i) => f().finally(() => { took[i] = ((Date.now() - t0) / 1000).toFixed(0) + ' с'; })));
   let bad = errs.length; rs.forEach((r, i) => { if (r.reason) bad++; console.log(r.reason ? '✖' : '✔', list[i][0], took[i], r.reason ? r.reason.message.split('\n')[0] : ''); });
