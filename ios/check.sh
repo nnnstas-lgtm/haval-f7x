@@ -20,8 +20,19 @@ for kind in haval gm; do
   sleep 4; xcrun simctl io "$id" screenshot "shots/$kind-2.png"
   sleep 7; xcrun simctl io "$id" screenshot "shots/$kind-3.png"
   kill $server; [ $n -lt 90 ]
+  [ "$(head -5 shots/$kind.log | grep -c 'ATZ$')" -eq 1 ] || { echo "первое подключение сорвалось: $kind"; exit 1; }
 done
 xcrun simctl launch --terminate-running-process "$id" $app; sleep 4; xcrun simctl io "$id" screenshot shots/home.png
+# Система выгрузила страницу, пока приложение было свёрнуто: оно открывает её заново и само подключается.
+node ios/fake-adapter.js haval shots/again.log & server=$!
+sleep 1; SIMCTL_CHILD_OBD_HOST=127.0.0.1 xcrun simctl launch --terminate-running-process "$id" $app
+sessions() { grep -A1 'ATI$' shots/again.log 2>/dev/null | grep -c 'ATZ$' || true; } # связь каждый раз начинается с этих двух команд
+for want in 1 2; do
+  n=0; until [ "$(sessions)" -ge $want ] || [ $n -ge 60 ]; do sleep 1; n=$((n+1)); done
+  [ $n -lt 60 ] || { echo "нет подключения $want"; xcrun simctl io "$id" screenshot shots/again.png; exit 1; }
+  [ $want = 2 ] || pkill -9 -f com.apple.WebKit.WebContent
+done
+sleep 2; xcrun simctl io "$id" screenshot shots/again.png; kill $server
 cp -R "$(xcrun simctl get_app_container "$id" $app data)/Documents" shots/; ls -la shots/Documents
 [ "$(ls shots/Documents/*.pdf | wc -l)" -eq 2 ]; [ "$(ls shots/Documents | grep -c html)" -eq 0 ]; [ "$(ls shots/Documents/*журнал.txt | wc -l)" -eq 2 ]
 for f in shots/Documents/*.pdf; do swift ios/pdftext.swift "$f"; done | tr '\n' ' ' > shots/pdf.txt # без переносов: фраза может занять две строки

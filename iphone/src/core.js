@@ -40,11 +40,21 @@ class Elm {
     if (!this.quiet) this.log.push([cmd, lines]);
     return lines;
   }
+  // Опоздавший ответ достался бы следующей команде, и весь обмен пошёл бы со сдвигом. Поэтому ждём тишины.
+  async settle(ms = 250) {
+    for (let i = 0; i < 20 && !this.dead; i++) {
+      this.buf = ''; await pause(ms);
+      if (!this.buf) return;
+      this.log.push(['опоздавший ответ', [this.buf.length + ' знаков']]);
+    }
+  }
   async at(cmd, required = true) {
-    const l = await this.raw('AT' + cmd);
+    let l = await this.raw('AT' + cmd);
+    for (let i = 0; required && i < 2 && !l.some(x => x.includes('OK')); i++) { await this.settle(); l = await this.raw('AT' + cmd); }
     if (/^ST[0-9A-F]{2}$/.test(cmd)) this.st = cmd;
     if (required && !l.some(x => x.includes('OK')))
-      throw new ScanError(`Адаптер не понимает команду AT${cmd}. Скорее всего, это упрощённая копия ELM327: нужен адаптер с полной поддержкой версии 1.4 или новее`);
+      throw new ScanError(l.includes('?') ? `Адаптер не понимает команду AT${cmd}. Скорее всего, это упрощённая копия ELM327: нужен адаптер с полной поддержкой версии 1.4 или новее`
+        : 'Адаптер отвечает невпопад. Выньте его из разъёма на 10 секунд и вставьте снова');
     return l;
   }
   allow(p) {
@@ -432,7 +442,11 @@ async function retryFailed(elm, rep, ui) {
 async function rereadBlock(elm, b) { await engineOff(elm); await elm.at('STFF'); await address(elm, b); await readUds(elm, b); await ident(elm, b); }
 // Команды, без которых нельзя опросить все блоки. Отказ виден сразу, ложное «OK» копии — нет.
 async function checkAdapter(elm) {
-  if (!elm.info) { await elm.link.write('ATI\r'); await pause(300); } // адаптер мог остаться занятым прошлой командой: прерываем её
+  if (!elm.info) { // адаптер мог остаться занятым прошлой командой: прерываем её и ждём, пока он договорит
+    elm.buf = ''; await elm.link.write('ATI\r');
+    await elm._prompt(3000).catch(() => { elm.hung = false; });
+    await elm.settle();
+  }
   await elm.raw('ATZ', 10000);
   for (const c of ['E0', 'L0', 'S0', 'H1', 'CAF1']) await elm.at(c);
   const test = async (...l) => { const no = []; for (const c of l) if (!(await elm.at(c, false)).some(x => x.includes('OK'))) no.push('AT' + c); return no; };

@@ -19,14 +19,30 @@ final class Page: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavi
         web.isOpaque = false
         web.uiDelegate = self
         web.navigationDelegate = self
+        let wait = UILabel(frame: view.bounds) // виден, пока страница не нарисовалась
+        wait.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        wait.text = "Загрузка…"
+        wait.textAlignment = .center
+        wait.textColor = .secondaryLabel
+        view.addSubview(wait)
         view.addSubview(web)
-        let page = Bundle.main.url(forResource: "index", withExtension: "html")!
-        web.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+        load()
         #if targetEnvironment(simulator)
         if let js = env["OBD_JS"] { // нажатия для автоматической проверки, в сборку для телефона не входит
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.web.evaluateJavaScript(js, completionHandler: nil) }
         }
         #endif
+    }
+
+    private func load() {
+        let page = Bundle.main.url(forResource: "index", withExtension: "html")!
+        web.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+    }
+
+    // Пока приложение свёрнуто, система может выгрузить страницу. Без этого остался бы пустой экран.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        close()
+        load()
     }
 
     // Наружу страница не ходит: разрешён только вложенный файл.

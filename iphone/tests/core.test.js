@@ -206,6 +206,22 @@ test('автомат: адаптер, застрявший в прошлой к�
   const { fails } = await C.autoCheck(async () => new C.Elm(car), spy(), fast); assert.deepEqual(fails, []);
   assert.equal(car.sent.filter(x => x[1] === 'ATSP0').length, 1); // долгий подбор протокола только в первый раз
 });
+// Адаптер после подключения задумался, затем отвечает на всё по очереди.
+const slow = (car, ms) => { const say = car.write.bind(car); let turn = new Promise(r => setTimeout(r, ms)); car.write = async s => { turn = turn.then(() => say(s)); }; return car; };
+test('медленный старт адаптера: ответы не сдвигаются, исправный адаптер не назван копией', async () => {
+  for (const ms of [700, 3300]) {
+    const elm = new C.Elm(slow(new FakeCar(), ms)), a = await C.checkAdapter(elm);
+    assert.deepEqual([a.name, a.volt, a.missing, a.weak], ['ELM327 v1.5', 12.4, [], []], `задержка ${ms}`);
+    if (ms > 3000) assert.match(C.journal(elm), /опоздавший ответ > \d+ знаков/);
+  }
+  const rep = await C.autoCheck(async () => new C.Elm(slow(new FakeCar(), 700)), ui, { listenMs: 5, waitMs: 5 });
+  assert.deepEqual(rep.fails, []); assert.ok(C.isComplete(rep));
+});
+test('адаптер не знает команду или отвечает невпопад: разные советы', async () => {
+  await assert.rejects(C.checkAdapter(new C.Elm(new FakeCar({ unsupported: 'E0' }))), /не понимает команду ATE0/);
+  const car = new FakeCar(), a = car.answer.bind(car); car.answer = c => c === 'ATE0' ? ['ELM327 v1.5'] : a(c);
+  await assert.rejects(C.checkAdapter(new C.Elm(car)), /невпопад. Выньте/);
+});
 test('стирание попадает в отчёт', async () => {
   const { elm, rep } = await run({}); await C.clearSelected(elm, rep, ui, ['7E0', '744'], true);
   assert.deepEqual(rep.clears[0].blocks.map(b => [b.req, b.before.length, b.after]), [['744', 1, ['B123411']], ['7E0', 2, []]]); assert.equal(rep.clears[0].obd.done, true);
