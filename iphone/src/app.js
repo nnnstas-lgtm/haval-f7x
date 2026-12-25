@@ -163,7 +163,7 @@ function collect(r) { // один код в одном блоке показыв
   const out = [];
   for (const b of r.blocks) for (const c of b.codes) if (c.fault) out.push({ code: c.code, now: c.now, conf: c.conf, gm: c.gm, where: title(b), req: b.req });
   for (const [k, conf] of [['saved', true], ['pending', false], ['permanent', true]]) for (const c of (r.obd ? r.obd[k].codes : []))
-    if (!out.some(x => x.code.slice(0, 5) === c.code)) out.push({ code: c.code, now: null, conf, gm: r.gm, where: c.id === '7E9' || c.id === '7EA' ? 'Коробка передач' : c.id === '7E8' ? 'Двигатель' : 'Блок ' + c.id, req: '' });
+    if (!out.some(x => x.code.slice(0, 5) === c.code)) out.push({ code: c.code, now: null, conf, perm: k === 'permanent', gm: r.gm, where: c.id === '7E9' || c.id === '7EA' ? 'Коробка передач' : c.id === '7E8' ? 'Двигатель' : 'Блок ' + c.id, req: '' });
   for (const c of r.engine ? r.engine.codes : []) if (!out.some(x => x.code.slice(0, 5) === c.code)) out.push({ code: c.code, now: null, conf: c.conf, gm: r.gm, where: AFTER, req: '' });
   return out.map(x => ({ ...x, ...advise(x.code) })).sort((a, b) => b.level - a.level || (b.now === true) - (a.now === true));
 }
@@ -218,7 +218,7 @@ function keep(r) {
 }
 function showSaved() {
   const e = $('saved'); if (!e || !saved) return;
-  e.className = saved.ok ? 'dim' : 'bad'; e.textContent = saved.ok ? 'Отчёт сохранён в iPhone: «Файлы», «На iPhone», «Проверка авто».' : 'Файл отчёта не сохранился: ' + saved.text;
+  e.className = saved.ok ? 'dim' : 'bad'; e.textContent = saved.ok ? 'Отчёт сохранён в iPhone: «Файлы», «На iPhone», «Проверка авто». Чтобы отправить его через интернет, отключитесь от Wi-Fi адаптера.' : 'Файл отчёта не сохранился: ' + saved.text;
 }
 async function share(r) {
   const x = files(r);
@@ -233,7 +233,7 @@ function result(r, old) {
   demo = !!r.demo;
   const rest = r.blocks.reduce((n, b) => n + b.codes.filter(c => !c.fault).length, 0), retry = can && r.finished && !v.full;
   show(`<h1>${old ? 'Проверка ' + esc(nice(r.date)) : 'Результат'}</h1>${r.car ? `<p class="dim">${esc(r.car)}</p>` : ''}
-  <div class="card"><div class="big ${v.cls}">${v.head}</div><p>Найдено ошибок: ${v.n}. Прочитано блоков: ${r.blocks.filter(b => b.ok).length} из ${r.blocks.length}.${rest ? ` Неактивных записей: ${rest}.` : ''}</p>${r.cleared ? '<p class="dim">Показано состояние после стирания.</p>' : ''}
+  <div class="card"><div class="big ${v.cls}">${v.head}</div><p>Найдено ошибок: ${v.n}. Прочитано блоков: ${r.blocks.filter(b => b.ok).length}\u00a0из\u00a0${r.blocks.length}.${rest ? ` Неактивных записей: ${rest}.` : ''}</p>${r.cleared ? '<p class="dim">Показано состояние после стирания.</p>' : ''}
   ${v.full ? '' : `<p class="warn"><b>Прочитано не всё.</b> ${esc(gaps(r)[0])}.</p>`}<p id="saved" class="dim"></p></div>
   ${btn('share', 'Выгрузить отчёт')}
   <h2>Что делать сейчас</h2><div class="card"><ol>${[...plan(r, f, can), ...(can && f.length && !native ? ['До стирания выгрузите отчёт.'] : [])].map(x => `<li>${x}</li>`).join('')}</ol></div>
@@ -265,7 +265,7 @@ function drawEngine(r, can) {
   const box = $('eng'); if (!box) return;
   const line = ([t, x, c]) => `<div class="row"><span>${t}</span><b class="${c}">${x}</b></div>`, e = r.engine, s = watch && watch.last, again = can ? btn('re2', 'Повторить замер', 'alt') : '';
   const h = e ? ['rest', 'min', 'run'].map(k => line(volts(k, e[k]))).join('') + PIDS.slice(0, 8).filter(p => e.values[p] != null).map(p => row(p, e.values[p], true)).join('')
-      + (e.codes.length ? `<p class="warn">После пуска появились ошибки: <span class="code">${esc(e.codes.map(c => c.code).join(', '))}</span></p>` : e.ok ? '<p class="ok">Новых ошибок после пуска нет.</p>' : '<p class="warn">Ошибки после пуска прочитаны не полностью.</p>') + again
+      + (e.codes.length ? `<p class="warn">После пуска появились ошибки: <span class="code">${esc(e.codes.map(c => c.code).join(', '))}</span></p>` : e.old ? '' : e.ok ? '<p class="ok">Новых ошибок после пуска нет.</p>' : '<p class="warn">Ошибки после пуска прочитаны не полностью.</p>') + again
     : verdict(r).top === 3 ? '<p><b class="bad">Двигатель не заводите.</b> Есть опасная ошибка, поэтому замер пропущен.</p>'
     : r.engineErr ? `<p class="bad">${esc(r.engineErr)}</p>` + again : !can ? '<p class="dim">Замер не сделан.</p>'
     : s && s.text ? `<div class="big warn">${s.text}</div>`
@@ -303,9 +303,11 @@ function bindNotes(redraw) {
 }
 async function work(name, r, f, next) {
   show(`<h1>${name}</h1><div class="card"><div class="bar"><i id="bar"></i></div><p>Не выключайте зажигание.</p></div>`);
+  const was = r.clears.length;
   let x; try { x = await f({ progress: p => { if ($('bar')) $('bar').style.width = p * 100 + '%'; } }); }
   catch (e) {
     r.log = journal(elm); const soft = e.soft && !elm.dead;
+    if (r.clears.length > was) keep(r); // стирание началось: в отчёте должно остаться, на чём оно прервалось
     show(`<h1>${soft ? 'Пока нельзя' : 'Не завершено'}</h1><div class="card"><p class="bad"><b>${esc(errText(e))}</b></p><p>${soft ? 'В машине ничего не изменилось.' : 'Запустите проверку заново, чтобы увидеть точное состояние.'}</p></div>${soft ? btn('back', 'Назад к результату') : ''}${btn('home', 'В начало', soft ? 'alt' : '')}`);
     on('back', () => result(r)); return on('home', () => home());
   }

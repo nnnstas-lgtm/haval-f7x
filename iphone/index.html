@@ -195,6 +195,23 @@ async function readObd(elm) {
   }
   return out;
 }
+// Лампа и самопроверка, стандартные коды, показатели и условия, при которых появилась ошибка.
+async function readEngine(elm, rep) {
+  const s = findReply(await elm.request('0101'), [0x41, 1]);
+  rep.ready = s && s.length >= 4 ? readiness(s) : null;
+  rep.obd = await readObd(elm);
+  const sup = await supported(elm);
+  rep.values = {}; rep.frame = {};
+  for (const p of Object.keys(F)) if (sup.has(p)) { const v = await pid(elm, p); if (v !== null) rep.values[p] = v; }
+  if (!rep.obd.saved.codes.length) return;
+  const d = findReply(await elm.request('020200'), [0x42, 2, 0]);
+  if (!d || d.length < 2 || !(d[0] || d[1])) return;
+  rep.frame.code = dtcName(d[0], d[1]);
+  for (const p of ['0C', '0D', '05', '04']) {
+    const x = findReply(await elm.request('02' + p + '00'), [0x42, parseInt(p, 16), 0]);
+    if (x && x.length >= (LEN2.has(p) ? 2 : 1)) rep.frame[p] = F[p][2](x);
+  }
+}
 // Принимать ответы только с одного адреса.
 async function only(elm, id) { await elm.at('CF' + id); await elm.at('CM7FF'); }
 async function address(elm, b) {
@@ -235,7 +252,7 @@ function decodeGm(lines, id) {
   return { codes, errors, end };
 }
 async function readGm(elm, b) {
-  Object.assign(b, { ok: false, codes: [], why: '', gm: true });
+  Object.assign(b, { ok: false, codes: [], why: 'чтение прервалось', gm: true });
   for (let i = 0; i < 2 && !b.ok; i++) {
     await elm.at('SH' + b.req); await only(elm, gmList(b.req)); await elm.at('CAF0');
     let r; try { r = decodeGm(await elm.request(GM_READ, 30000), gmList(b.req)); } finally { if (!elm.dead && !elm.hung) await elm.at('CAF1'); }
@@ -251,7 +268,7 @@ async function readUds(elm, b) {
   return b;
 }
 async function readCodes(elm, b) {
-  Object.assign(b, { ok: false, codes: [], why: '' });
+  Object.assign(b, { ok: false, codes: [], why: 'чтение прервалось' });
   let nrc = 0;
   for (const q of ['1902FF', '1902FF', '190209']) {
     const r = await ask(elm, b, q), ms = r.msgs[b.res] || [];
@@ -329,26 +346,8 @@ async function fullScan(elm, rep, ui, ctl = {}, range = null) {
     rep.gm = rep.proto === '6' && !rep.lacks.length ? await isGm(elm, rep.vin) : /^[1-3]G/.test(rep.vin);
     rep.car = carName(rep.vin, rep.gm);
     ui.car && ui.car(rep.car);
-    const s = findReply(await elm.request('0101'), [0x41, 1]);
-    rep.ready = s && s.length >= 4 ? readiness(s) : null;
   });
-  await step('obd', async () => {
-    rep.obd = await readObd(elm);
-    const sup = await supported(elm);
-    rep.values = {};
-    for (const p of Object.keys(F)) if (sup.has(p)) { const v = await pid(elm, p); if (v !== null) rep.values[p] = v; }
-    rep.frame = {};
-    if (rep.obd.saved.codes.length) {
-      const d = findReply(await elm.request('020200'), [0x42, 2, 0]);
-      if (d && d.length >= 2 && (d[0] || d[1])) {
-        rep.frame.code = dtcName(d[0], d[1]);
-        for (const p of ['0C', '0D', '05', '04']) {
-          const x = findReply(await elm.request('02' + p + '00'), [0x42, parseInt(p, 16), 0]);
-          if (x && x.length >= (LEN2.has(p) ? 2 : 1)) rep.frame[p] = F[p][2](x);
-        }
-      }
-    }
-  });
+  await step('obd', () => readEngine(elm, rep));
   if (rep.proto !== '6') throw new ScanError('Стандартные коды прочитаны, но связь идёт по другому протоколу (' + rep.proto + '), поэтому остальные блоки не опрошены');
   if (rep.values['0C'] > 0) throw new ScanError('Двигатель работает. Заглушите его, включите зажигание без пуска и повторите проверку');
   if (rep.lacks.length) throw new ScanError('Адаптер не понимает ' + rep.lacks.join(', ') + '. Похоже на упрощённую копию ELM327: стандартные ошибки прочитаны, остальные блоки с ним не проверить');
@@ -399,17 +398,22 @@ async function engineOff(elm) {
   if (rpm === null) throw Object.assign(new ScanError('Не удалось убедиться, что двигатель заглушен. Включите зажигание и повторите'), { soft: true });
   if (rpm > 0) throw Object.assign(new ScanError('Двигатель работает. Заглушите его, включите зажигание без пуска и повторите'), { soft: true });
 }
-// Стирает только в выбранных блоках, затем читает их заново и обновляет отчёт.
+// Стирает только в выбранных блоках, затем читает заново всё, что стирание меняет.
+// Запись о стирании попадает в отчёт сразу: если связь оборвётся, будет видно, на чём остановились.
 async function clearSelected(elm, rep, ui, reqs, needObd) {
   await engineOff(elm);
+  const std = () => [...new Set([...rep.obd.saved.codes, ...rep.obd.pending.codes, ...(rep.engine ? rep.engine.codes : [])].map(c => c.code))];
   const res = { blocks: [], obdAsked: needObd, obdDone: null }, targets = rep.blocks.filter(b => reqs.includes(b.req));
+  const rec = { at: new Date().toISOString(), blocks: res.blocks, obd: needObd ? { before: std(), done: false, after: null } : null };
   await elm.at('STFF');
+  rep.clears.push(rec);
   elm.allowClear = true;
   try {
     for (const [i, b] of targets.entries()) {
       ui.progress(i / (targets.length + 1), targets.length);
       await address(elm, b);
-      const x = { req: b.req, before: b.codes.map(c => c.code), done: false, why: '' };
+      const x = { req: b.req, before: b.codes.map(c => c.code), done: false, why: 'связь оборвалась, итог неизвестен', after: null };
+      res.blocks.push(x);
       const go = async () => {
         const r = await elm.request(b.gm ? '04' : '14FFFFFF', 30000), ms = r.msgs[b.res] || [], n = ms.filter(m => m[0] === 0x7F && m[1] === (b.gm ? 4 : 0x14)).pop();
         x.done = ms.some(m => m[0] === (b.gm ? 0x44 : 0x54));
@@ -418,9 +422,13 @@ async function clearSelected(elm, rep, ui, reqs, needObd) {
       };
       const nrc = await go();
       if (!x.done && !b.gm && [0x22, 0x7E, 0x7F].includes(nrc)) await inSession(elm, b, go);
-      res.blocks.push(x);
+      if (x.done) { rep.cleared = true; Object.assign(b, { ok: false, codes: [], why: 'после стирания не перечитан' }); }
     }
-    if (needObd) { await functional(elm); res.obdDone = !!findReply(await elm.request('04', 30000), [0x44]); }
+    if (needObd) {
+      await functional(elm);
+      rec.obd.done = res.obdDone = !!findReply(await elm.request('04', 30000), [0x44]);
+      if (res.obdDone) { rep.cleared = true; for (const k in rep.obd) rep.obd[k] = { ok: false, codes: [], errors: [] }; }
+    }
   } finally { elm.allowClear = false; }
   for (const x of res.blocks) {
     const b = rep.blocks.find(y => y.req === x.req);
@@ -428,8 +436,10 @@ async function clearSelected(elm, rep, ui, reqs, needObd) {
     x.after = b.ok ? b.codes.filter(c => c.fault).map(c => c.code) : null;
   }
   await functional(elm);
-  rep.obd = await readObd(elm); rep.cleared = true;
-  rep.clears.push({ at: new Date().toISOString(), blocks: res.blocks, obd: needObd ? { done: res.obdDone, after: [...rep.obd.saved.codes, ...rep.obd.pending.codes].map(c => c.code) } : null });
+  await readEngine(elm, rep);
+  if (!obdOk(rep.obd)) { await pause(1500); await readEngine(elm, rep); } // сразу после стирания двигатель может промолчать
+  if (rep.engine) Object.assign(rep.engine, { codes: [], old: true }); // что осталось, уже есть в стандартных кодах
+  if (needObd) rec.obd.after = obdOk(rep.obd) ? std() : null;
   ui.progress(1, targets.length);
   return res;
 }
@@ -438,7 +448,8 @@ async function retryFailed(elm, rep, ui) {
   await engineOff(elm);
   const again = rep.missed; rep.missed = [];
   await elm.at('AT0', false); await elm.at('ST32');
-  for (const m of again) { const ids = await probe(elm, m.a, rep); if (ids.length === 1 && !rep.blocks.some(b => b.res === ids[0])) rep.blocks.push({ req: m.a, res: ids[0], gm: !!rep.gm, ok: false, codes: [], why: '' }); }
+  try { for (const m of again) { const ids = await probe(elm, m.a, rep); if (ids.length === 1 && !rep.blocks.some(b => b.res === ids[0])) rep.blocks.push({ req: m.a, res: ids[0], gm: !!rep.gm, ok: false, codes: [], why: 'не дошла очередь' }); } }
+  catch (e) { rep.missed = again; throw e; } // оборвалось: пропущенное остаётся пропущенным
   rep.lost = rep.lost.filter(i => !rep.blocks.some(b => b.res === i));
   await elm.at('STFF');
   const bad = rep.blocks.filter(b => !b.ok);
@@ -544,7 +555,7 @@ const DEMO_GM = { // коды хранятся как «код, признак, 
   '241': { res: '641', name: '', codes: '95900212' }, '243': { res: '643', name: '', codes: '40355A10' } };
 class FakeCar {
   constructor(o = {}) {
-    Object.assign(this, { ecus: JSON.parse(JSON.stringify(DEMO)), rpm: 0, volt: '12.4V', saved: '03010420', pending: '', busy: [], vin: 'LGWTEST0000000001', off: 0,
+    Object.assign(this, { ecus: JSON.parse(JSON.stringify(DEMO)), rpm: 0, volt: '12.4V', saved: '03010420', pending: '', permanent: '', busy: [], vin: 'LGWTEST0000000001', off: 0,
       stuck: '9234112F', delay: 0, sent: [] }, o);
     if (this.gm) { this.ecus = o.ecus || JSON.parse(JSON.stringify(DEMO_GM)); this.vin = o.vin || '1GYS4TES5GR000001'; this.stuck = '95900212'; }
     this.reset();
@@ -635,12 +646,12 @@ class FakeCar {
   }
   obd(c) {
     if (c === '0100' && this.off > 0) { this.off--; return ['SEARCHING...', 'UNABLE TO CONNECT']; }
-    if (c === '04') { this.saved = this.pending = ''; if (this.gm) this.ecus['7E0'].codes = ''; return ['7E80144']; }
+    if (c === '04') { this.saved = this.pending = ''; this.fresh = true; if (this.gm) this.ecus['7E0'].codes = ''; return ['7E80144']; }
     const lst = (m, s) => m + hexw(s.length / 4, 2) + s, run = this.rpm > 0;
     const t = { '0100': '4100BE3EA813', '0120': '412080020001', '0140': '414044000010', '0902': '490201' + [...this.vin].map(x => hexw(x.charCodeAt(0), 2)).join(''),
-      '03': lst('43', this.saved), '07': lst('47', this.pending), '0A': lst('4A', ''),
-      '0101': '4101' + (this.saved ? '82' : '00') + '0765' + '04', '0104': run ? '410438' : '410400', '0105': '41055F', '0106': '410682', '0107': '410789',
-      '010B': '410B62', '010C': '410C' + hexw(this.rpm * 4, 4), '010D': '410D00', '010F': '410F3C', '0111': '411126', '011F': '411F0000', '0121': '41210025',
+      '03': lst('43', this.saved), '07': lst('47', this.pending), '0A': lst('4A', this.permanent),
+      '0101': '4101' + (this.saved ? '82' : '00') + '0765' + (this.fresh ? '65' : '04'), '0104': run ? '410438' : '410400', '0105': '41055F', '0106': '410682', '0107': '410789',
+      '010B': run ? '410B23' : '410B62', '010C': '410C' + hexw(this.rpm * 4, 4), '010D': '410D00', '010F': '410F3C', '0111': '411126', '011F': run ? '411F0014' : '411F0000', '0121': this.fresh ? '41210000' : '41210025',
       '012F': '412F80', '0131': '413101F4', '0142': '4142' + hexw(Math.round(parseFloat(this.volt) * 1000), 4), '0146': '41462D', '015C': '415C5A',
       '020200': '4202000301', '020C00': '420C000C80', '020D00': '420D0000', '020500': '4205005A', '020400': '42040040' };
     return t[c] ? ['SEARCHING...', ...this.frames('7E8', t[c])] : ['NO DATA'];
@@ -699,7 +710,7 @@ function advise(code) { const r = RULES.find(x => x[0].test(code)); return { lev
 const VERSION = '1.1';
 const BITS = [[1, 'есть сейчас'], [4, 'ожидает подтверждения'], [8, 'подтверждена'], [32, 'появлялась после прошлого стирания'], [128, 'просит включить лампу']];
 const flags = c => (c.gm ? [[2, 'есть сейчас'], [16, 'сохранена'], [128, 'просит включить лампу']] : BITS).filter(x => c.st & x[0] && !(x[0] === 4 && c.st & 8 && !c.gm)).map(x => x[1]).join(', ') || 'проверка ещё не пройдена';
-const stateText = x => x.where === AFTER ? 'появилась после пуска' : x.now ? 'есть сейчас' : x.conf ? 'сохранена, сейчас не подтверждена' : 'ещё не подтверждена';
+const stateText = x => x.perm ? 'постоянная: сканером не стирается, машина уберёт её сама, когда в поездках убедится в исправности' : x.where === AFTER ? 'появилась после пуска' : x.now ? 'есть сейчас' : x.conf ? 'сохранена, сейчас не подтверждена' : 'ещё не подтверждена';
 const levelText = x => x.level === 1 && !isStd(x.code) ? 'Важность неизвестна' : ['', 'Проверьте', 'Важно', 'Опасно'][x.level];
 const AFTER = 'Двигатель, после пуска';
 const longDate = d => new Date(d).toLocaleString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -730,34 +741,36 @@ function volts(k, v) {
   return [t, `${fmt(v)}\u00a0В, ${{ bad: 'плохо', warn: 'проверьте', ok: 'норма' }[c]}`, c];
 }
 
-const REPORT_CSS = `body{font:13px/1.4 -apple-system,system-ui,sans-serif;color:#111;background:#fff;max-width:760px;margin:0 auto;padding:12px}
-h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;margin:20px 0 6px;break-after:avoid}p{margin:0 0 6px}ol,ul{margin:0;padding-left:20px}li{margin-bottom:3px}
-table{width:100%;border-collapse:collapse;margin-bottom:6px}td,th{border-bottom:1px solid #ccc;padding:5px 8px 5px 0;text-align:left;vertical-align:top;overflow-wrap:anywhere}th{font-size:11px;color:#555;white-space:nowrap}tr{break-inside:avoid}
-.ok{color:#157f3c}.warn{color:#a35a00}.bad{color:#c2261c}.dim{color:#555;font-size:11px}.box{border:1px solid #bbb;border-radius:8px;padding:10px 12px;margin:10px 0}.big{font-size:18px;font-weight:700}
-code{font:600 12px ui-monospace,Menlo,monospace;white-space:nowrap}pre{font:10px/1.35 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}`;
+// Строки таблиц сделаны сеткой: движок iPhone рвёт обычные строки между страницами. Шрифт не системный: из-за него в PDF буква «к» копируется как «ĸ».
+const REPORT_CSS = `body{font:13px/1.4 'Helvetica Neue',Arial,sans-serif;color:#111;background:#fff;max-width:760px;margin:0 auto;padding:12px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;margin:20px 0 6px;break-inside:avoid}h2::after{content:'';display:block;height:110px;margin-bottom:-110px}p{margin:0 0 6px}ol,ul{margin:0;padding-left:20px}li{margin-bottom:3px}
+table,thead,tbody{display:block}tr{display:grid;grid-template-columns:var(--c);column-gap:10px;align-items:baseline;border-bottom:1px solid #ccc;break-inside:avoid}td,th{display:block;min-width:0;padding:5px 0;text-align:left;overflow-wrap:break-word}th{font-size:11px;color:#555}
+.ok{color:#157f3c}.warn{color:#a35a00}.bad{color:#c2261c}.dim{color:#555;font-size:11px}.box{border:1px solid #bbb;border-radius:8px;padding:10px 12px;margin:10px 0;break-inside:avoid}.big{font-size:18px;font-weight:700}
+code{font:700 12px Menlo,monospace;white-space:nowrap}pre{font:10px/1.35 Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}`;
+const COLS = { pair: '3fr 2fr', values: '2fr 1fr 1fr', errors: '88px 1.25fr 1fr', blocks: '1.3fr 74px 1.4fr 1.3fr', records: '1fr 66px 2.4fr 1.4fr 40px', clears: '1fr 1.4fr 1.2fr' };
 function reportHtml(r, withLog) {
   const f = collect(r), v = verdict(r), e = r.engine, g = gaps(r), d = r.diff;
-  const table = (head, rows) => rows.length ? `<table>${head.length ? `<tr>${head.map(x => `<th>${x}</th>`).join('')}</tr>` : ''}${rows.map(x => `<tr>${x.map(y => `<td>${y}</td>`).join('')}</tr>`).join('')}</table>` : '';
+  const table = (kind, head, rows) => rows.length ? `<table style="--c:${COLS[kind].replace(/([\d.]+fr)/g, 'minmax(0,$1)')}">${head.length ? `<thead><tr>${head.map(x => `<th>${x}</th>`).join('')}</tr></thead>` : ''}<tbody>${rows.map(x => `<tr>${x.map(y => `<td>${y}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '';
   const sec = (h, b) => b ? `<h2>${h}</h2>${b}` : '', list = a => a.length ? `<ul>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
   const code = c => `<code>${esc(c)}</code>`, b = (c, t) => `<b class="${c}">${t}</b>`, val = (o, p, run) => o && o[p] != null ? b(judge(p, o[p], run), `${fmt(o[p])}\u00a0${F[p][1]}`) : '';
   const name = c => { const x = explain(c.code, c.gm); return `<b>${esc(x.title)}</b>${x.sub ? '. Характер: ' + esc(x.sub) : ''}${x.en ? `<br><span class="dim">${esc(x.en)}</span>` : ''}`; };
   const records = r.blocks.flatMap(x => x.codes.map(c => [esc(title(x)), code(c.code), name(c), esc(flags(c)), code(hx(c.st))]));
   const std = r.obd ? [['saved', 'сохранённые'], ['pending', 'ожидающие'], ['permanent', 'постоянные']].map(([k, t]) => [t, r.obd[k].codes.length ? r.obd[k].codes.map(c => code(c.code)).join(', ') : r.obd[k].ok ? 'нет' : k === 'permanent' ? 'машина не отдаёт' : b('bad', 'не прочитаны')]) : [];
   const body = `<h1>Отчёт о проверке автомобиля</h1><p>${esc(r.car || 'Автомобиль')}, VIN ${r.vin ? 'заканчивается на ' + esc(r.vin.slice(-4)) : 'не прочитан'}<br>${esc(longDate(r.date))}${r.demo ? '<br><b>ДЕМО: это не ваша машина</b>' : ''}</p>
-  <div class="box"><p class="big ${v.cls}">${v.head}</p><p>Ошибок: ${v.n}. Прочитано блоков: ${r.blocks.filter(x => x.ok).length} из ${r.blocks.length}. ${v.full ? 'Проверка полная.' : b('warn', 'Прочитано не всё, список ниже.')}</p>${r.cleared ? '<p>Показано состояние после стирания.</p>' : ''}</div>`
+  <div class="box"><p class="big ${v.cls}">${v.head}</p><p>Ошибок: ${v.n}. Прочитано блоков: ${r.blocks.filter(x => x.ok).length}\u00a0из\u00a0${r.blocks.length}. ${v.full ? 'Проверка полная.' : b('warn', 'Прочитано не всё, список ниже.')}</p>${r.cleared ? '<p>Показано состояние после стирания.</p>' : ''}</div>`
   + sec('Что делать', `<ol>${plan(r, f, false).map(x => `<li>${x}</li>`).join('')}</ol>`)
-  + sec('Ошибки', table(['Код', 'Что это и где', 'Что проверить'], f.map(x => [`${code(x.code)}<br>${b(x.level > 1 ? 'bad' : 'warn', levelText(x))}`, `${name(x)}<br>${esc(x.where)}, ${stateText(x)}`, `<ol>${x.steps.map(s => `<li>${s}</li>`).join('')}</ol>`])))
+  + sec('Ошибки', table('errors', ['Код', 'Что это и где', 'Что проверить'], f.map(x => [`${code(x.code)}<br>${b(x.level > 1 ? 'bad' : 'warn', levelText(x))}`, `${name(x)}<br>${esc(x.where)}, ${stateText(x)}`, `<ol>${x.steps.map(s => `<li>${s}</li>`).join('')}</ol>`])))
   + sec('Не прочитано', list(g))
   + (d && (d.added.length || d.gone.length) ? sec('С прошлой проверки ' + esc(nice(d.date)), (d.added.length ? `<p>Появились: ${d.added.map(code).join(', ')}</p>` : '') + (d.gone.length ? `<p>Исчезли: ${d.gone.map(code).join(', ')}</p>` : '')) : '')
-  + sec('Аккумулятор и генератор', table([], e ? ['rest', 'min', 'run'].map(k => { const [t, x, c] = volts(k, e[k]); return [t, b(c, x)]; }) : [['Напряжение у разъёма при включённом зажигании', b(voltNote(r.volt)[1], (r.volt == null ? '' : fmt(r.volt) + '\u00a0В, ') + voltNote(r.volt)[0])]]))
-  + sec('Показатели', table(['', 'Зажигание включено', 'Двигатель работает'], PIDS.filter(p => (r.values[p] ?? (e && e.values[p])) != null).map(p => [F[p][0], val(r.values, p), val(e && e.values, p, true)])))
-  + sec('Стандартные коды', table([], [...std, ...(e ? [['после пуска двигателя', e.codes.length ? e.codes.map(c => code(c.code)).join(', ') : e.ok ? 'новых нет' : b('warn', 'прочитаны не полностью')]] : []), ...(r.ready ? [['лампа Check Engine', r.ready.lamp ? b('bad', 'включена') : b('ok', 'выключена')]] : [])]))
-  + (r.frame.code ? sec('Когда появилась ' + esc(r.frame.code), table([], PIDS.filter(p => r.frame[p] != null).map(p => [F[p][0], val(r.frame, p)]))) : '')
-  + (r.ready ? sec('Самопроверка систем', table([], r.ready.tests.map(t => [t[0], t[1] ? b('ok', 'пройдена') : b('warn', 'не завершена')]))) : '')
-  + sec('Блоки', table(['Блок', 'Адрес', 'Деталь и программа', 'Итог'], r.blocks.map(x => [esc(title(x)), code(x.req + '/' + x.res), esc([x.name, x.part, x.soft].filter(Boolean).join(', ')) || '<span class="dim">не сообщил</span>', x.ok ? `ошибок ${x.codes.filter(c => c.fault).length}, всего записей ${x.codes.length}` : b('bad', 'не прочитан: ' + esc(x.why))])))
-  + sec('Все записи блоков', table(['Блок', 'Код', 'Значение', 'Состояние', 'Статус'], records))
-  + r.clears.map(c => sec('Стирание, ' + esc(longDate(c.at)), table(['Где', 'Было', 'Итог'], [...c.blocks.map(x => { const y = r.blocks.find(z => z.req === x.req); return [esc(y ? title(y) : x.req), x.before.map(code).join(', '), !x.done ? b('bad', 'не стёрто: ' + esc(x.why)) : !x.after ? b('bad', 'не удалось перепроверить') : x.after.length ? b('bad', 'вернулись: ') + x.after.map(code).join(', ') : b('ok', 'чисто')]; }),
-    ...(c.obd ? [['Стандартные коды', '', !c.obd.done ? b('bad', 'машина не подтвердила') : c.obd.after.length ? b('bad', 'вернулись: ') + c.obd.after.map(code).join(', ') : b('ok', 'чисто')]] : [])]))).join('')
+  + sec('Аккумулятор и генератор', table('pair', [], e ? ['rest', 'min', 'run'].map(k => { const [t, x, c] = volts(k, e[k]); return [t, b(c, x)]; }) : [['Напряжение у разъёма при включённом зажигании', b(voltNote(r.volt)[1], (r.volt == null ? '' : fmt(r.volt) + '\u00a0В, ') + voltNote(r.volt)[0])]]))
+  + sec('Показатели', table('values', ['', 'Зажигание включено', 'Двигатель работает'], PIDS.filter(p => (r.values[p] ?? (e && e.values[p])) != null).map(p => [F[p][0], val(r.values, p), val(e && e.values, p, true)])))
+  + sec('Стандартные коды', table('pair', [], [...std, ...(e && !e.old ? [['после пуска двигателя', e.codes.length ? e.codes.map(c => code(c.code)).join(', ') : e.ok ? 'новых нет' : b('warn', 'прочитаны не полностью')]] : []), ...(r.ready ? [['лампа Check Engine', r.ready.lamp ? b('bad', 'включена') : b('ok', 'выключена')]] : [])]))
+  + (r.frame.code ? sec('Когда появилась ' + esc(r.frame.code), table('pair', [], PIDS.filter(p => r.frame[p] != null).map(p => [F[p][0], val(r.frame, p)]))) : '')
+  + (r.ready ? sec('Самопроверка систем', table('pair', [], r.ready.tests.map(t => [t[0], t[1] ? b('ok', 'пройдена') : b('warn', 'не завершена')]))) : '')
+  + sec('Блоки', table('blocks', ['Блок', 'Адрес', 'Деталь и программа', 'Итог'], r.blocks.map(x => [esc(title(x)), code(x.req + '/' + x.res), esc([x.name, x.part, x.soft].filter(Boolean).join(', ')) || '<span class="dim">не сообщил</span>', x.ok ? `ошибок ${x.codes.filter(c => c.fault).length}, всего записей ${x.codes.length}` : b('bad', 'не прочитан: ' + esc(x.why))])))
+  + sec('Все записи блоков', table('records', ['Блок', 'Код', 'Значение', 'Состояние', 'Статус'], records))
+  + r.clears.map(c => sec('Стирание, ' + esc(longDate(c.at)), table('clears', ['Где', 'Было', 'Итог'], [...c.blocks.map(x => { const y = r.blocks.find(z => z.req === x.req); return [esc(y ? title(y) : x.req), x.before.map(code).join(', '), !x.done ? b('bad', 'не стёрто: ' + esc(x.why)) : !x.after ? b('bad', 'не удалось перепроверить') : x.after.length ? b('bad', 'вернулись: ') + x.after.map(code).join(', ') : b('ok', 'чисто')]; }),
+    ...(c.obd ? [['Стандартные коды', (c.obd.before || []).map(code).join(', '), !c.obd.done ? b('bad', 'машина не подтвердила') : !c.obd.after ? b('bad', 'не удалось перепроверить') : c.obd.after.length ? b('bad', 'вернулись: ') + c.obd.after.map(code).join(', ') : b('ok', 'чисто')]] : [])]))).join('')
   + sec('Границы проверки', list(limits(r)))
   + sec('Технические сведения', `<p class="dim">Адаптер: ${esc(r.adapter)}${r.weak && r.weak.length ? ', не понимает ' + esc(r.weak.join(', ')) + ', длинные ответы собраны вручную' : ''}. Протокол: ${esc(r.proto || 'не определён')}. Программа «Проверка авто» ${VERSION}. Советы общие и не заменяют осмотр в сервисе.</p>`)
   + (withLog && r.log ? `<details><summary>Журнал обмена с машиной</summary><pre>${esc(r.log)}</pre></details>` : '');
@@ -936,7 +949,7 @@ function collect(r) { // один код в одном блоке показыв
   const out = [];
   for (const b of r.blocks) for (const c of b.codes) if (c.fault) out.push({ code: c.code, now: c.now, conf: c.conf, gm: c.gm, where: title(b), req: b.req });
   for (const [k, conf] of [['saved', true], ['pending', false], ['permanent', true]]) for (const c of (r.obd ? r.obd[k].codes : []))
-    if (!out.some(x => x.code.slice(0, 5) === c.code)) out.push({ code: c.code, now: null, conf, gm: r.gm, where: c.id === '7E9' || c.id === '7EA' ? 'Коробка передач' : c.id === '7E8' ? 'Двигатель' : 'Блок ' + c.id, req: '' });
+    if (!out.some(x => x.code.slice(0, 5) === c.code)) out.push({ code: c.code, now: null, conf, perm: k === 'permanent', gm: r.gm, where: c.id === '7E9' || c.id === '7EA' ? 'Коробка передач' : c.id === '7E8' ? 'Двигатель' : 'Блок ' + c.id, req: '' });
   for (const c of r.engine ? r.engine.codes : []) if (!out.some(x => x.code.slice(0, 5) === c.code)) out.push({ code: c.code, now: null, conf: c.conf, gm: r.gm, where: AFTER, req: '' });
   return out.map(x => ({ ...x, ...advise(x.code) })).sort((a, b) => b.level - a.level || (b.now === true) - (a.now === true));
 }
@@ -991,7 +1004,7 @@ function keep(r) {
 }
 function showSaved() {
   const e = $('saved'); if (!e || !saved) return;
-  e.className = saved.ok ? 'dim' : 'bad'; e.textContent = saved.ok ? 'Отчёт сохранён в iPhone: «Файлы», «На iPhone», «Проверка авто».' : 'Файл отчёта не сохранился: ' + saved.text;
+  e.className = saved.ok ? 'dim' : 'bad'; e.textContent = saved.ok ? 'Отчёт сохранён в iPhone: «Файлы», «На iPhone», «Проверка авто». Чтобы отправить его через интернет, отключитесь от Wi-Fi адаптера.' : 'Файл отчёта не сохранился: ' + saved.text;
 }
 async function share(r) {
   const x = files(r);
@@ -1006,7 +1019,7 @@ function result(r, old) {
   demo = !!r.demo;
   const rest = r.blocks.reduce((n, b) => n + b.codes.filter(c => !c.fault).length, 0), retry = can && r.finished && !v.full;
   show(`<h1>${old ? 'Проверка ' + esc(nice(r.date)) : 'Результат'}</h1>${r.car ? `<p class="dim">${esc(r.car)}</p>` : ''}
-  <div class="card"><div class="big ${v.cls}">${v.head}</div><p>Найдено ошибок: ${v.n}. Прочитано блоков: ${r.blocks.filter(b => b.ok).length} из ${r.blocks.length}.${rest ? ` Неактивных записей: ${rest}.` : ''}</p>${r.cleared ? '<p class="dim">Показано состояние после стирания.</p>' : ''}
+  <div class="card"><div class="big ${v.cls}">${v.head}</div><p>Найдено ошибок: ${v.n}. Прочитано блоков: ${r.blocks.filter(b => b.ok).length}\u00a0из\u00a0${r.blocks.length}.${rest ? ` Неактивных записей: ${rest}.` : ''}</p>${r.cleared ? '<p class="dim">Показано состояние после стирания.</p>' : ''}
   ${v.full ? '' : `<p class="warn"><b>Прочитано не всё.</b> ${esc(gaps(r)[0])}.</p>`}<p id="saved" class="dim"></p></div>
   ${btn('share', 'Выгрузить отчёт')}
   <h2>Что делать сейчас</h2><div class="card"><ol>${[...plan(r, f, can), ...(can && f.length && !native ? ['До стирания выгрузите отчёт.'] : [])].map(x => `<li>${x}</li>`).join('')}</ol></div>
@@ -1038,7 +1051,7 @@ function drawEngine(r, can) {
   const box = $('eng'); if (!box) return;
   const line = ([t, x, c]) => `<div class="row"><span>${t}</span><b class="${c}">${x}</b></div>`, e = r.engine, s = watch && watch.last, again = can ? btn('re2', 'Повторить замер', 'alt') : '';
   const h = e ? ['rest', 'min', 'run'].map(k => line(volts(k, e[k]))).join('') + PIDS.slice(0, 8).filter(p => e.values[p] != null).map(p => row(p, e.values[p], true)).join('')
-      + (e.codes.length ? `<p class="warn">После пуска появились ошибки: <span class="code">${esc(e.codes.map(c => c.code).join(', '))}</span></p>` : e.ok ? '<p class="ok">Новых ошибок после пуска нет.</p>' : '<p class="warn">Ошибки после пуска прочитаны не полностью.</p>') + again
+      + (e.codes.length ? `<p class="warn">После пуска появились ошибки: <span class="code">${esc(e.codes.map(c => c.code).join(', '))}</span></p>` : e.old ? '' : e.ok ? '<p class="ok">Новых ошибок после пуска нет.</p>' : '<p class="warn">Ошибки после пуска прочитаны не полностью.</p>') + again
     : verdict(r).top === 3 ? '<p><b class="bad">Двигатель не заводите.</b> Есть опасная ошибка, поэтому замер пропущен.</p>'
     : r.engineErr ? `<p class="bad">${esc(r.engineErr)}</p>` + again : !can ? '<p class="dim">Замер не сделан.</p>'
     : s && s.text ? `<div class="big warn">${s.text}</div>`
@@ -1076,9 +1089,11 @@ function bindNotes(redraw) {
 }
 async function work(name, r, f, next) {
   show(`<h1>${name}</h1><div class="card"><div class="bar"><i id="bar"></i></div><p>Не выключайте зажигание.</p></div>`);
+  const was = r.clears.length;
   let x; try { x = await f({ progress: p => { if ($('bar')) $('bar').style.width = p * 100 + '%'; } }); }
   catch (e) {
     r.log = journal(elm); const soft = e.soft && !elm.dead;
+    if (r.clears.length > was) keep(r); // стирание началось: в отчёте должно остаться, на чём оно прервалось
     show(`<h1>${soft ? 'Пока нельзя' : 'Не завершено'}</h1><div class="card"><p class="bad"><b>${esc(errText(e))}</b></p><p>${soft ? 'В машине ничего не изменилось.' : 'Запустите проверку заново, чтобы увидеть точное состояние.'}</p></div>${soft ? btn('back', 'Назад к результату') : ''}${btn('home', 'В начало', soft ? 'alt' : '')}`);
     on('back', () => result(r)); return on('home', () => home());
   }

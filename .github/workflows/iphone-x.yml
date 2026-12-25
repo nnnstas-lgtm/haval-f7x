@@ -1,0 +1,21 @@
+# Прогон на iPhone X: новее iOS 16 эта модель не поддерживает. Запуск вручную, система скачивается несколько минут.
+name: iPhone X
+on: workflow_dispatch
+permissions: { contents: read }
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - run: ios/build.sh iphonesimulator
+      - name: Симулятор iOS 16.4
+        run: |
+          df -h /
+          sudo xcodebuild -downloadPlatform iOS -buildVersion 16.4 | tail -5
+          xcrun simctl list runtimes
+      - name: Проверка на iPhone X
+        run: ios/check.sh "$(xcrun simctl create x com.apple.CoreSimulator.SimDeviceType.iPhone-X com.apple.CoreSimulator.SimRuntime.iOS-16-4)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: iPhoneX, path: shots }

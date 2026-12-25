@@ -9,7 +9,7 @@ const DEMO_GM = { // коды хранятся как «код, признак, 
   '241': { res: '641', name: '', codes: '95900212' }, '243': { res: '643', name: '', codes: '40355A10' } };
 class FakeCar {
   constructor(o = {}) {
-    Object.assign(this, { ecus: JSON.parse(JSON.stringify(DEMO)), rpm: 0, volt: '12.4V', saved: '03010420', pending: '', busy: [], vin: 'LGWTEST0000000001', off: 0,
+    Object.assign(this, { ecus: JSON.parse(JSON.stringify(DEMO)), rpm: 0, volt: '12.4V', saved: '03010420', pending: '', permanent: '', busy: [], vin: 'LGWTEST0000000001', off: 0,
       stuck: '9234112F', delay: 0, sent: [] }, o);
     if (this.gm) { this.ecus = o.ecus || JSON.parse(JSON.stringify(DEMO_GM)); this.vin = o.vin || '1GYS4TES5GR000001'; this.stuck = '95900212'; }
     this.reset();
@@ -100,12 +100,12 @@ class FakeCar {
   }
   obd(c) {
     if (c === '0100' && this.off > 0) { this.off--; return ['SEARCHING...', 'UNABLE TO CONNECT']; }
-    if (c === '04') { this.saved = this.pending = ''; if (this.gm) this.ecus['7E0'].codes = ''; return ['7E80144']; }
+    if (c === '04') { this.saved = this.pending = ''; this.fresh = true; if (this.gm) this.ecus['7E0'].codes = ''; return ['7E80144']; }
     const lst = (m, s) => m + hexw(s.length / 4, 2) + s, run = this.rpm > 0;
     const t = { '0100': '4100BE3EA813', '0120': '412080020001', '0140': '414044000010', '0902': '490201' + [...this.vin].map(x => hexw(x.charCodeAt(0), 2)).join(''),
-      '03': lst('43', this.saved), '07': lst('47', this.pending), '0A': lst('4A', ''),
-      '0101': '4101' + (this.saved ? '82' : '00') + '0765' + '04', '0104': run ? '410438' : '410400', '0105': '41055F', '0106': '410682', '0107': '410789',
-      '010B': '410B62', '010C': '410C' + hexw(this.rpm * 4, 4), '010D': '410D00', '010F': '410F3C', '0111': '411126', '011F': '411F0000', '0121': '41210025',
+      '03': lst('43', this.saved), '07': lst('47', this.pending), '0A': lst('4A', this.permanent),
+      '0101': '4101' + (this.saved ? '82' : '00') + '0765' + (this.fresh ? '65' : '04'), '0104': run ? '410438' : '410400', '0105': '41055F', '0106': '410682', '0107': '410789',
+      '010B': run ? '410B23' : '410B62', '010C': '410C' + hexw(this.rpm * 4, 4), '010D': '410D00', '010F': '410F3C', '0111': '411126', '011F': run ? '411F0014' : '411F0000', '0121': this.fresh ? '41210000' : '41210025',
       '012F': '412F80', '0131': '413101F4', '0142': '4142' + hexw(Math.round(parseFloat(this.volt) * 1000), 4), '0146': '41462D', '015C': '415C5A',
       '020200': '4202000301', '020C00': '420C000C80', '020D00': '420D0000', '020500': '4205005A', '020400': '42040040' };
     return t[c] ? ['SEARCHING...', ...this.frames('7E8', t[c])] : ['NO DATA'];

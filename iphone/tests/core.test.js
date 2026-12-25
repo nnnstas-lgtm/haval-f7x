@@ -210,4 +210,29 @@ test('стирание попадает в отчёт', async () => {
   const { elm, rep } = await run({}); await C.clearSelected(elm, rep, ui, ['7E0', '744'], true);
   assert.deepEqual(rep.clears[0].blocks.map(b => [b.req, b.before.length, b.after]), [['744', 1, ['B123411']], ['7E0', 2, []]]); assert.equal(rep.clears[0].obd.done, true);
 });
+test('после стирания отчёт показывает новое состояние, а не прежнее', async () => {
+  const { elm, rep } = await run({}); assert.ok(rep.ready.lamp); assert.equal(rep.frame.code, 'P0301');
+  rep.engine = { codes: [{ code: 'P0171', id: '7E8', conf: false }], values: {}, ok: true };
+  await C.clearSelected(elm, rep, ui, ['7E0'], true);
+  assert.equal(rep.ready.lamp, false); assert.equal(rep.ready.tests.filter(t => !t[1]).length, 4); assert.equal(rep.values['21'], 0); assert.deepEqual(rep.frame, {}); assert.ok(rep.cleared); assert.deepEqual([rep.engine.codes, rep.engine.old], [[], true]);
+  assert.deepEqual(rep.clears[0].obd, { before: ['P0301', 'P0420', 'P0171'], done: true, after: [] }); assert.equal(rep.values['05'], 55);
+});
+test('стирание: молчание после него не считается «чисто»', async () => {
+  const { car, elm, rep } = await run({}), o = car.obd.bind(car); let mute = false;
+  car.obd = c => { if (c === '04') mute = true; return mute && c === '03' ? ['NO DATA'] : o(c); };
+  const r = await C.clearSelected(elm, rep, ui, [], true);
+  assert.equal(r.obdDone, true); assert.equal(rep.clears[0].obd.after, null); assert.ok(!C.isComplete(rep));
+});
+test('стирание: обрыв связи остаётся в отчёте, прежние коды не выдаются за нынешние', async () => {
+  const { car, elm, rep } = await run({}); let n = 0;
+  car.onCommand = (sh, c) => { if (c === '14FFFFFF' && ++n === 2) car.dieAt = 'x', car.onClose(); };
+  await assert.rejects(C.clearSelected(elm, rep, ui, ['733', '744', '7E0'], true), /потеряна/);
+  const [c] = rep.clears; assert.deepEqual(c.blocks.map(b => [b.req, b.done, b.after]), [['733', true, null], ['744', false, null]]);
+  assert.match(c.blocks[1].why, /неизвестен/); assert.equal(c.obd.done, false); assert.ok(rep.cleared); assert.ok(!C.isComplete(rep));
+  assert.deepEqual(rep.blocks[0].codes, []); assert.match(rep.blocks[0].why, /не перечитан/); assert.equal(elm.allowClear, false);
+});
+test('дочитывание оборвалось: пропущенное остаётся пропущенным', async () => {
+  const { car, elm, rep } = await run({ glitch: '733' }); assert.equal(rep.missed.length, 1);
+  car.dieAt = '733'; await assert.rejects(C.retryFailed(elm, rep, ui), /потеряна/); assert.equal(rep.missed.length, 1); assert.ok(!C.isComplete(rep));
+});
 describe('ядро', { concurrency: true }, () => all.forEach(([n, f]) => one(n, f)));

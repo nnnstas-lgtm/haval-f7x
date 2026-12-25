@@ -167,6 +167,23 @@ async function readObd(elm) {
   }
   return out;
 }
+// Лампа и самопроверка, стандартные коды, показатели и условия, при которых появилась ошибка.
+async function readEngine(elm, rep) {
+  const s = findReply(await elm.request('0101'), [0x41, 1]);
+  rep.ready = s && s.length >= 4 ? readiness(s) : null;
+  rep.obd = await readObd(elm);
+  const sup = await supported(elm);
+  rep.values = {}; rep.frame = {};
+  for (const p of Object.keys(F)) if (sup.has(p)) { const v = await pid(elm, p); if (v !== null) rep.values[p] = v; }
+  if (!rep.obd.saved.codes.length) return;
+  const d = findReply(await elm.request('020200'), [0x42, 2, 0]);
+  if (!d || d.length < 2 || !(d[0] || d[1])) return;
+  rep.frame.code = dtcName(d[0], d[1]);
+  for (const p of ['0C', '0D', '05', '04']) {
+    const x = findReply(await elm.request('02' + p + '00'), [0x42, parseInt(p, 16), 0]);
+    if (x && x.length >= (LEN2.has(p) ? 2 : 1)) rep.frame[p] = F[p][2](x);
+  }
+}
 // Принимать ответы только с одного адреса.
 async function only(elm, id) { await elm.at('CF' + id); await elm.at('CM7FF'); }
 async function address(elm, b) {
@@ -207,7 +224,7 @@ function decodeGm(lines, id) {
   return { codes, errors, end };
 }
 async function readGm(elm, b) {
-  Object.assign(b, { ok: false, codes: [], why: '', gm: true });
+  Object.assign(b, { ok: false, codes: [], why: 'чтение прервалось', gm: true });
   for (let i = 0; i < 2 && !b.ok; i++) {
     await elm.at('SH' + b.req); await only(elm, gmList(b.req)); await elm.at('CAF0');
     let r; try { r = decodeGm(await elm.request(GM_READ, 30000), gmList(b.req)); } finally { if (!elm.dead && !elm.hung) await elm.at('CAF1'); }
@@ -223,7 +240,7 @@ async function readUds(elm, b) {
   return b;
 }
 async function readCodes(elm, b) {
-  Object.assign(b, { ok: false, codes: [], why: '' });
+  Object.assign(b, { ok: false, codes: [], why: 'чтение прервалось' });
   let nrc = 0;
   for (const q of ['1902FF', '1902FF', '190209']) {
     const r = await ask(elm, b, q), ms = r.msgs[b.res] || [];
@@ -301,26 +318,8 @@ async function fullScan(elm, rep, ui, ctl = {}, range = null) {
     rep.gm = rep.proto === '6' && !rep.lacks.length ? await isGm(elm, rep.vin) : /^[1-3]G/.test(rep.vin);
     rep.car = carName(rep.vin, rep.gm);
     ui.car && ui.car(rep.car);
-    const s = findReply(await elm.request('0101'), [0x41, 1]);
-    rep.ready = s && s.length >= 4 ? readiness(s) : null;
   });
-  await step('obd', async () => {
-    rep.obd = await readObd(elm);
-    const sup = await supported(elm);
-    rep.values = {};
-    for (const p of Object.keys(F)) if (sup.has(p)) { const v = await pid(elm, p); if (v !== null) rep.values[p] = v; }
-    rep.frame = {};
-    if (rep.obd.saved.codes.length) {
-      const d = findReply(await elm.request('020200'), [0x42, 2, 0]);
-      if (d && d.length >= 2 && (d[0] || d[1])) {
-        rep.frame.code = dtcName(d[0], d[1]);
-        for (const p of ['0C', '0D', '05', '04']) {
-          const x = findReply(await elm.request('02' + p + '00'), [0x42, parseInt(p, 16), 0]);
-          if (x && x.length >= (LEN2.has(p) ? 2 : 1)) rep.frame[p] = F[p][2](x);
-        }
-      }
-    }
-  });
+  await step('obd', () => readEngine(elm, rep));
   if (rep.proto !== '6') throw new ScanError('Стандартные коды прочитаны, но связь идёт по другому протоколу (' + rep.proto + '), поэтому остальные блоки не опрошены');
   if (rep.values['0C'] > 0) throw new ScanError('Двигатель работает. Заглушите его, включите зажигание без пуска и повторите проверку');
   if (rep.lacks.length) throw new ScanError('Адаптер не понимает ' + rep.lacks.join(', ') + '. Похоже на упрощённую копию ELM327: стандартные ошибки прочитаны, остальные блоки с ним не проверить');
@@ -371,17 +370,22 @@ async function engineOff(elm) {
   if (rpm === null) throw Object.assign(new ScanError('Не удалось убедиться, что двигатель заглушен. Включите зажигание и повторите'), { soft: true });
   if (rpm > 0) throw Object.assign(new ScanError('Двигатель работает. Заглушите его, включите зажигание без пуска и повторите'), { soft: true });
 }
-// Стирает только в выбранных блоках, затем читает их заново и обновляет отчёт.
+// Стирает только в выбранных блоках, затем читает заново всё, что стирание меняет.
+// Запись о стирании попадает в отчёт сразу: если связь оборвётся, будет видно, на чём остановились.
 async function clearSelected(elm, rep, ui, reqs, needObd) {
   await engineOff(elm);
+  const std = () => [...new Set([...rep.obd.saved.codes, ...rep.obd.pending.codes, ...(rep.engine ? rep.engine.codes : [])].map(c => c.code))];
   const res = { blocks: [], obdAsked: needObd, obdDone: null }, targets = rep.blocks.filter(b => reqs.includes(b.req));
+  const rec = { at: new Date().toISOString(), blocks: res.blocks, obd: needObd ? { before: std(), done: false, after: null } : null };
   await elm.at('STFF');
+  rep.clears.push(rec);
   elm.allowClear = true;
   try {
     for (const [i, b] of targets.entries()) {
       ui.progress(i / (targets.length + 1), targets.length);
       await address(elm, b);
-      const x = { req: b.req, before: b.codes.map(c => c.code), done: false, why: '' };
+      const x = { req: b.req, before: b.codes.map(c => c.code), done: false, why: 'связь оборвалась, итог неизвестен', after: null };
+      res.blocks.push(x);
       const go = async () => {
         const r = await elm.request(b.gm ? '04' : '14FFFFFF', 30000), ms = r.msgs[b.res] || [], n = ms.filter(m => m[0] === 0x7F && m[1] === (b.gm ? 4 : 0x14)).pop();
         x.done = ms.some(m => m[0] === (b.gm ? 0x44 : 0x54));
@@ -390,9 +394,13 @@ async function clearSelected(elm, rep, ui, reqs, needObd) {
       };
       const nrc = await go();
       if (!x.done && !b.gm && [0x22, 0x7E, 0x7F].includes(nrc)) await inSession(elm, b, go);
-      res.blocks.push(x);
+      if (x.done) { rep.cleared = true; Object.assign(b, { ok: false, codes: [], why: 'после стирания не перечитан' }); }
     }
-    if (needObd) { await functional(elm); res.obdDone = !!findReply(await elm.request('04', 30000), [0x44]); }
+    if (needObd) {
+      await functional(elm);
+      rec.obd.done = res.obdDone = !!findReply(await elm.request('04', 30000), [0x44]);
+      if (res.obdDone) { rep.cleared = true; for (const k in rep.obd) rep.obd[k] = { ok: false, codes: [], errors: [] }; }
+    }
   } finally { elm.allowClear = false; }
   for (const x of res.blocks) {
     const b = rep.blocks.find(y => y.req === x.req);
@@ -400,8 +408,10 @@ async function clearSelected(elm, rep, ui, reqs, needObd) {
     x.after = b.ok ? b.codes.filter(c => c.fault).map(c => c.code) : null;
   }
   await functional(elm);
-  rep.obd = await readObd(elm); rep.cleared = true;
-  rep.clears.push({ at: new Date().toISOString(), blocks: res.blocks, obd: needObd ? { done: res.obdDone, after: [...rep.obd.saved.codes, ...rep.obd.pending.codes].map(c => c.code) } : null });
+  await readEngine(elm, rep);
+  if (!obdOk(rep.obd)) { await pause(1500); await readEngine(elm, rep); } // сразу после стирания двигатель может промолчать
+  if (rep.engine) Object.assign(rep.engine, { codes: [], old: true }); // что осталось, уже есть в стандартных кодах
+  if (needObd) rec.obd.after = obdOk(rep.obd) ? std() : null;
   ui.progress(1, targets.length);
   return res;
 }
@@ -410,7 +420,8 @@ async function retryFailed(elm, rep, ui) {
   await engineOff(elm);
   const again = rep.missed; rep.missed = [];
   await elm.at('AT0', false); await elm.at('ST32');
-  for (const m of again) { const ids = await probe(elm, m.a, rep); if (ids.length === 1 && !rep.blocks.some(b => b.res === ids[0])) rep.blocks.push({ req: m.a, res: ids[0], gm: !!rep.gm, ok: false, codes: [], why: '' }); }
+  try { for (const m of again) { const ids = await probe(elm, m.a, rep); if (ids.length === 1 && !rep.blocks.some(b => b.res === ids[0])) rep.blocks.push({ req: m.a, res: ids[0], gm: !!rep.gm, ok: false, codes: [], why: 'не дошла очередь' }); } }
+  catch (e) { rep.missed = again; throw e; } // оборвалось: пропущенное остаётся пропущенным
   rep.lost = rep.lost.filter(i => !rep.blocks.some(b => b.res === i));
   await elm.at('STFF');
   const bad = rep.blocks.filter(b => !b.ok);
