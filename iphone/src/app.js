@@ -165,7 +165,7 @@ function collect(r) { // один код в одном блоке показыв
   for (const [k, conf] of [['saved', true], ['pending', false], ['permanent', true]]) for (const c of (r.obd ? r.obd[k].codes : []))
     if (!out.some(x => x.code.slice(0, 5) === c.code)) out.push({ code: c.code, now: null, conf, perm: k === 'permanent', gm: r.gm, where: c.id === '7E9' || c.id === '7EA' ? 'Коробка передач' : c.id === '7E8' ? 'Двигатель' : 'Блок ' + c.id, req: '' });
   for (const c of r.engine ? r.engine.codes : []) if (!out.some(x => x.code.slice(0, 5) === c.code)) out.push({ code: c.code, now: null, conf: c.conf, gm: r.gm, where: AFTER, req: '' });
-  return out.map(x => ({ ...x, ...advise(x.code, x.gm) })).sort((a, b) => b.level - a.level || (b.now === true) - (a.now === true));
+  return out.map(x => ({ ...x, haval: isHaval(r), ...advise(x.code, x.gm) })).sort((a, b) => b.level - a.level || (b.now === true) - (a.now === true));
 }
 const title = b => notes.get('blocks')[b.req] || b.name || blockName(b.req);
 const blockName = q => ({ '7E0': 'Двигатель', '7E1': 'Коробка передач', '7E2': 'Коробка передач', '241': 'Кузов (BCM)', '243': 'Тормоза (ABS)', '247': 'Подушки безопасности', '24B': 'Передняя камера' }[q] || 'Блок ' + q);
@@ -182,7 +182,7 @@ function voltNote(v) {
   return v < 11.8 ? ['сильно разряжен, зарядите', 'bad'] : v < 12.2 ? ['подразряжен', 'warn'] : v > 15 ? ['слишком высокое', 'bad'] : ['в норме', 'ok'];
 }
 function errCard(x) {
-  const e = explain(x.code, x.gm);
+  const e = explain(x.code, x.gm, x.haval);
   return `<div class="card"><div class="${x.level > 1 ? 'bad' : 'warn'}"><b>${levelText(x)}</b></div>
   <div class="big">${esc(e.title)}</div>${e.sub ? `<p>Характер: ${esc(e.sub)}.</p>` : ''}
   <p class="dim"><span class="code">${esc(x.code)}</span>, ${esc(x.where)}, ${stateText(x)}</p>
@@ -320,7 +320,7 @@ function blockView(r, b, back, can) {
   show(`<h1>${esc(title(b))}</h1><div class="card"><div class="row"><span>Адрес</span><b class="code">${esc(b.req)}/${esc(b.res)}</b></div>
   ${b.name ? `<div class="row"><span>Имя в блоке</span><b>${esc(b.name)}</b></div>` : ''}${b.part ? `<div class="row"><span>Номер детали</span><b>${esc(b.part)}</b></div>` : ''}${b.soft ? `<div class="row"><span>Версия программы</span><b>${esc(b.soft)}</b></div>` : ''}</div>
   ${btn('name', 'Назвать блок по-своему', 'alt')}<h2>Все записи: ${b.codes.length}</h2>
-  ${!b.ok ? `<div class="card bad"><b>Блок не прочитан:</b> ${esc(b.why)}</div>` : !b.codes.length ? '<div class="card ok"><b>Записей нет</b></div>' : b.codes.map(c => { const e = explain(c.code, c.gm);
+  ${!b.ok ? `<div class="card bad"><b>Блок не прочитан:</b> ${esc(b.why)}</div>` : !b.codes.length ? '<div class="card ok"><b>Записей нет</b></div>' : b.codes.map(c => { const e = explain(c.code, c.gm, isHaval(r));
     return `<div class="card"><div class="${c.fault ? 'warn' : 'dim'}"><b>${c.fault ? 'Ошибка' : 'Неактивная запись'}</b></div><div class="big">${esc(e.title)}</div>${e.sub ? `<p>Характер: ${esc(e.sub)}.</p>` : ''}
     <p class="dim"><span class="code">${esc(c.code)}</span>, статус ${hx(c.st)}: ${flags(c)}</p><button class="alt" data-note="${esc(c.code)}">${e.own ? 'Изменить расшифровку' : 'Вписать свою расшифровку'}</button></div>`; }).join('')}
   ${can ? btn('re', 'Перечитать блок', 'alt') : ''}${can && b.ok && b.codes.length ? btn('del', 'Стереть только этот блок', 'del') : ''}${btn('back', 'Назад')}`);

@@ -82,6 +82,21 @@ const app = make => `(()=>{let car,n=0;window.__ops=[];window.__files=[];window.
       const f = await p.evaluate(() => __files.map(x => [x.op, x.name, x.html.length, x.log.length, x.html.includes('Зарядка от генератора'), /1GYS4/.test(x.html + x.log)])); assert.equal(f.length, 2); assert(f.every(x => x[0] === 'save' && x[2] > 5000 && x[3] > 1000 && !x[5])); assert.deepEqual(f.map(x => x[4]), [false, true]); assert.equal(f[0][1], f[1][1]); assert.match(f[0][1], /^Отчёт Cadillac Escalade 2016 \d{4}/);
       await clk(p, 'share'); await p.waitForFunction(() => __files.some(x => x.op === 'send')); const t = await p.evaluate(() => __car.sent.filter(x => /^(04|10|14|2E|11)/.test(x[1])).length); assert.equal(t, 0);
       await clk(p, 'home'); await has(p, 'Подключено.'); await new Promise(r => setTimeout(r, 1500)); await no(p, 'Идёт проверка'); assert.equal(await p.evaluate(() => $('go').hidden), false); await clk(p, 'go'); await has(p, 'Идёт проверка'); },
+    // Коды и статусы из отчёта Car Scanner по живому Haval F7x. Адресов блоков в отчёте нет, здесь они условные.
+    async havalReport() { const car = { saved: '0133', pending: '0300', ecus: {
+        '7E0': { res: '7E8', name: 'ECM', codes: '013300ED' + '03000065' },
+        '733': { res: '7B3', name: 'ABS/ESP', codes: 'C155082B' + 'C500052B' },
+        '744': { res: '7C4', name: 'TPMS', codes: '408354A9' + '408353A9' + '408352A9' + '408351A9' } } };
+      const p = await open(app(`()=>new FakeCar(${JSON.stringify(car)})`)); await has(p, RES); await has(p, 'Отчёт сохранён в iPhone'); await has(p, 'Нужна проверка до дальней поездки'); await fits(p); await shot(p, '9haval');
+      const cards = await p.evaluate(() => [...document.querySelectorAll('.card')].map(c => c.textContent)), card = c => cards.find(x => x.includes(c)) || '';
+      for (const [c, w] of [['C008351', 'переднее левое'], ['C008352', 'переднее правое'], ['C008353', 'заднее правое'], ['C008354', 'заднее левое']]) {
+        assert.match(card(c), new RegExp(`не привязан: ${w} колесо`), c); assert.match(card(c), /манометром/, c); assert.doesNotMatch(card(c), /тормоза и руль|Характер/, c); }
+      assert.match(card('U050005'), /Отрицательный ответ блока двигателя/); assert.match(card('U015508'), /сбой сообщений по шине/);
+      assert.match(card('P030000'), /катушки всех цилиндров/); assert.match(card('P013300'), /утечки перед датчиком/);
+      const html = await p.evaluate(() => __files.find(x => x.op === 'save').html); for (const t of ['переднее левое колесо', 'заднее левое колесо', 'Отрицательный ответ блока двигателя']) assert(html.includes(t), t);
+      // Без признака Haval и у GM значения Haval не подставляются.
+      const o = await p.evaluate(() => [explain('C008351', false).title, explain('C008351', true, true).title, advise('C008351', true).steps.join()]);
+      assert.doesNotMatch(o[0] + o[1], /привязан/); assert.doesNotMatch(o[2], /манометром/); },
     async nativeBack() { const p = await open(app("n=>new FakeCar(n===1?{dieAt:'750'}:{})")); await had(p, 'Haval / Great Wall'); await had(p, 'Связь пропала'); await has(p, '4\u00a0из\u00a04'); await no(p, 'Прочитано не всё'); },
     async nativeStop() { const p = await open(app('()=>new FakeCar({off:99})')); await has(p, 'Включите зажигание'); await clk(p, 'stop'); await has(p, 'Проверка остановлена'); await has(p, 'машина молчит'); await no(p, 'Идёт проверка'); },
     async nativeCrank() { const p = await open(app("n=>{const c=new FakeCar(n===1?{}:{rpm:800,volt:'14.0V'});if(n===1){let k=0,r=0;c.onCommand=(s,x)=>{if(x==='1902FF')r=1;if(r&&x==='ATRV'&&++k===9)c.dieAt=c.sh}}return c}")); await has(p, RES); await had(p, 'Связь пропала'); await has(p, DONE, 40000); await has(p, '14\u00a0В'); } };

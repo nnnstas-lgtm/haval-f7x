@@ -1,5 +1,5 @@
 // Отчёт одним файлом: для сервиса, печати и перепроверки. Приложение для iPhone делает из него PDF.
-const VERSION = '1.2';
+const VERSION = '1.3';
 const BITS = [[1, 'есть сейчас'], [4, 'ожидает подтверждения'], [8, 'подтверждена'], [32, 'появлялась после прошлого стирания'], [128, 'просит включить лампу']];
 const flags = c => (c.gm ? [[2, 'есть сейчас'], [16, 'сохранена'], [128, 'просит включить лампу']] : BITS).filter(x => c.st & x[0] && !(x[0] === 4 && c.st & 8 && !c.gm)).map(x => x[1]).join(', ') || 'проверка ещё не пройдена';
 const stateText = x => x.perm ? 'постоянная: сканером не стирается, машина уберёт её сама, когда в поездках убедится в исправности' : x.where === AFTER ? 'появилась после пуска' : x.now ? 'есть сейчас' : x.conf ? 'сохранена, сейчас не подтверждена' : 'ещё не подтверждена';
@@ -45,7 +45,7 @@ function reportHtml(r, withLog) {
   const table = (kind, head, rows) => rows.length ? `<table style="--c:${COLS[kind].replace(/([\d.]+fr)/g, 'minmax(0,$1)')}">${head.length ? `<thead><tr>${head.map(x => `<th>${x}</th>`).join('')}</tr></thead>` : ''}<tbody>${rows.map(x => `<tr>${x.map(y => `<td>${y}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '';
   const sec = (h, b) => b ? `<h2>${h}</h2>${b}` : '', list = a => a.length ? `<ul>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
   const code = c => `<code>${esc(c)}</code>`, b = (c, t) => `<b class="${c}">${t}</b>`, val = (o, p, run) => o && o[p] != null ? b(judge(p, o[p], run), `${fmt(o[p])}\u00a0${F[p][1]}`) : '';
-  const name = c => { const x = explain(c.code, c.gm); return `<b>${esc(x.title)}</b>${x.sub ? '. Характер: ' + esc(x.sub) : ''}${x.en ? `<br><span class="dim">${esc(x.en)}</span>` : ''}`; };
+  const name = c => { const x = explain(c.code, c.gm, isHaval(r)); return `<b>${esc(x.title)}</b>${x.sub ? '. Характер: ' + esc(x.sub) : ''}${x.en ? `<br><span class="dim">${esc(x.en)}</span>` : ''}`; };
   const records = r.blocks.flatMap(x => x.codes.map(c => [esc(title(x)), code(c.code), name(c), esc(flags(c)), code(hx(c.st))]));
   const std = r.obd ? [['saved', 'сохранённые'], ['pending', 'ожидающие'], ['permanent', 'постоянные']].map(([k, t]) => [t, r.obd[k].codes.length ? r.obd[k].codes.map(c => code(c.code)).join(', ') : r.obd[k].ok ? 'нет' : k === 'permanent' ? 'машина не отдаёт' : b('bad', 'не прочитаны')]) : [];
   const body = `<h1>Отчёт о проверке автомобиля</h1><p>${esc(r.car || 'Автомобиль')}, VIN ${r.vin ? 'заканчивается на ' + esc(r.vin.slice(-4)) : 'не прочитан'}<br>${esc(longDate(r.date))}${r.demo ? '<br><b>ДЕМО: это не ваша машина</b>' : ''}</p>
@@ -72,6 +72,6 @@ function text(r) {
   const f = collect(r), v = verdict(r), e = r.engine;
   return [`${r.car || 'Автомобиль'}, проверка ${nice(r.date)}${r.demo ? ' (ДЕМО)' : ''}`, v.head + (v.full ? '' : '. ПРОВЕРКА НЕПОЛНАЯ'), `VIN: ${r.vin ? '…' + r.vin.slice(-4) : 'не прочитан'}. Напряжение: ${r.volt ?? '-'} В`,
     ...(e ? ['rest', 'min', 'run'].map(k => volts(k, e[k]).slice(0, 2).join(': ')) : []), '',
-    ...f.map(x => { const y = explain(x.code, x.gm); return `${x.code} (${x.where}, ${stateText(x)}): ${y.title}${y.sub ? ', ' + y.sub : ''}`; }), '', 'Блоки:',
+    ...f.map(x => { const y = explain(x.code, x.gm, x.haval); return `${x.code} (${x.where}, ${stateText(x)}): ${y.title}${y.sub ? ', ' + y.sub : ''}`; }), '', 'Блоки:',
     ...r.blocks.map(b => `${b.req}/${b.res} ${title(b)}: ${b.ok ? 'ошибок ' + b.codes.filter(c => c.fault).length + (b.codes.length ? '; все записи: ' + b.codes.map(c => c.code + ' [' + hx(c.st) + ']').join(', ') : '') : 'не прочитан, ' + b.why}`), ...gaps(r).map(x => 'Не прочитано: ' + x), ...limits(r)].join('\n');
 }
